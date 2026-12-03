@@ -7,6 +7,18 @@ const SERVER_INFO = {
   version: '1.2.0',
 }
 
+const BRAND_FIELDS = {
+  brand: { type: 'string', description: '品牌名称，多品牌账号可指定' },
+  brandId: { type: 'string', description: '品牌 UUID，可用品牌名称或编号指定' },
+}
+
+const TARGET_WORDS = {
+  type: 'array',
+  items: { type: 'string' },
+  minItems: 1,
+  description: '同一品牌下已添加的主目标词列表，与 word 二选一',
+}
+
 const TOOLS = [
   {
     name: 'doudana_setup',
@@ -23,6 +35,33 @@ const TOOLS = [
     name: 'doudana_account',
     description: '查询 Doudana 当前账户余额、各服务收费标准、充值提醒及绑定品牌。',
     inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'doudana_words',
+    description: '查看账号已保存的目标词、所属品牌和可接受的备选词。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        page: { type: 'integer', minimum: 1, description: '页码，默认 1' },
+      },
+    },
+  },
+  {
+    name: 'doudana_add_word',
+    description: '保存一个主目标词，可同时指定可计入命中的备选词。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        word: { type: 'string', description: '主目标词' },
+        alternatives: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可接受的备选词，每个词单独一项',
+        },
+        ...BRAND_FIELDS,
+      },
+      required: ['word'],
+    },
   },
   {
     name: 'doudana_videos',
@@ -54,14 +93,15 @@ const TOOLS = [
   },
   {
     name: 'doudana_query',
-    description: '提交新的真机蓝词核验，立即返回任务编号。用 doudana_query_status 查看进度和结果。可传 url+word 或已关注视频。',
+    description: '提交新的真机蓝词核验，立即返回任务编号。用 doudana_query_status 查看进度和结果。首次查询可传视频链接和一个目标词或同一品牌下的多个已保存目标词。',
     inputSchema: {
       type: 'object',
       properties: {
         url: { type: 'string', description: '抖音分享口令、v.douyin.com 短链或作品长链' },
         videoId: { type: 'string', description: '已关注视频 UUID 或列表序号（如 #1）' },
-        word: { type: 'string', description: '目标蓝词关键词（已有监控视频复查可不填）' },
-        brand: { type: 'string', description: '多品牌账号时可指定品牌名' },
+        word: { type: 'string', description: '单个目标蓝词，与 words 二选一。已有监控视频按原目标复查时可省略' },
+        words: TARGET_WORDS,
+        ...BRAND_FIELDS,
         wait: { type: 'boolean', description: '用户明确要求等结果时传 true，默认 false' },
       },
     },
@@ -85,7 +125,9 @@ const TOOLS = [
       properties: {
         url: { type: 'string', description: '抖音链接或口令' },
         videoId: { type: 'string', description: '视频 UUID 或序号（如 #1）' },
-        word: { type: 'string', description: '目标蓝词' },
+        word: { type: 'string', description: '单个目标蓝词，与 words 二选一' },
+        words: TARGET_WORDS,
+        ...BRAND_FIELDS,
         intervalMinutes: { type: 'integer', description: '监控间隔分钟数（如 15/30/60），默认 60' },
         scheduleId: { type: 'string', description: '若是启停已有任务，传 scheduleId + enabled' },
         enabled: { type: 'boolean', description: '开启或暂停已有定时任务' },
@@ -132,6 +174,17 @@ async function handleToolCall(name, args = {}) {
     case 'doudana_account':
       result = await runAction('account', {})
       break
+    case 'doudana_words':
+      result = await runAction('words', { page: args.page })
+      break
+    case 'doudana_add_word':
+      result = await runAction('add-word', {
+        word: args.word,
+        alternatives: args.alternatives,
+        brand: args.brand,
+        brandId: args.brandId,
+      })
+      break
     case 'doudana_videos':
       result = await runAction('videos', {
         page: args.page,
@@ -164,7 +217,9 @@ async function handleToolCall(name, args = {}) {
         url: args.url,
         videoId: args.videoId,
         word: args.word,
+        words: args.words,
         brand: args.brand,
+        brandId: args.brandId,
         wait: args.wait === true,
       })
       break
@@ -182,6 +237,9 @@ async function handleToolCall(name, args = {}) {
           url: args.url,
           videoId: args.videoId,
           word: args.word,
+          words: args.words,
+          brand: args.brand,
+          brandId: args.brandId,
           intervalMinutes: args.intervalMinutes ?? 60,
         })
       }

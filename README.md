@@ -50,6 +50,14 @@ curl -fsSL https://doudana.com/downloads/install.sh | bash
 
 - `doudana_videos` 查看关注列表。用 `doudana_video` 查看一条的详细结果，或传 `details: true` 展开本页。CLI 对应 `videos --details`。
 - `doudana_query` 提交真机核验并返回任务编号。用 `doudana_query_status` 或 CLI 的 `query-status --run-id <任务编号>` 查看进度。需要等待结果时，可传 `wait: true` 或使用 `query --wait`。
+- `doudana_words` 分页查看账号的主词、备选词和品牌。`doudana_add_word` 保存一个新主词，可同时填写多个备选词。账号有多个品牌时可以指定品牌。
+- 查同一条视频的多个词时，把已保存的同品牌主词传给 `doudana_query` 的 `words` 数组。定时监控使用相同选词规则。每个主词下的备选词自动计入命中。
+
+对话示例
+
+- 「列一下我的目标词。」
+- 「给福邦添加目标词 A，备选词填 A1 和 A2。」
+- 「用 A 和 B 一起查 #1，查完告诉我结果。」
 
 ---
 
@@ -71,6 +79,8 @@ curl -fsSL https://doudana.com/downloads/install.sh | bash
 | `GET /account` | `blue:read` | 查询账户余额、单价与绑定品牌 |
 | `GET /blue-terms/videos` | `blue:read` | 分页获取关注视频、目标词占比与全部出词分布 |
 | `GET /blue-terms/videos/:videoId` | `blue:read` | 获取单条视频历史核验与真人搜概况 |
+| `GET /blue-terms/words` | `blue:read` | 分页查看账号的目标词和备选词 |
+| `POST /blue-terms/words` | `blue:query` | 保存目标词，接口用逗号分隔的字符串传递备选词 |
 | `POST /blue-terms/queries` | `blue:query` | 提交抖音口令/链接执行真机蓝词核验 |
 | `GET /blue-terms/queries/:runId` | `blue:read` | 查询单轮蓝词核验状态与各词占比 |
 | `POST /blue-terms/schedules` | `blue:query` | 开启或更新定时蓝词监控 |

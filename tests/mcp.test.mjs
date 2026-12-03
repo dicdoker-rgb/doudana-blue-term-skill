@@ -11,6 +11,12 @@ import { fileURLToPath } from 'node:url'
 const serverScript = fileURLToPath(new URL('../scripts/mcp.mjs', import.meta.url))
 const videoId = 'c42dd978-026d-4007-ac87-6d99da2e9313'
 const runId = 'cb92ec8d-9dee-4105-a50c-f1e5d17970a6'
+const brand = { id: '8037547e-58ec-4ce5-a3e5-0ea41aee2812', name: '示例品牌' }
+const otherBrand = { id: '56169ad1-e4a5-449a-a1ca-9a0097bfee83', name: '另一个品牌' }
+const targetWords = [
+  { id: '8a1ca8ac-d6b3-4ba7-b0a7-fcd6ada24b31', word: '目标一', brandId: brand.id },
+  { id: '052f5a88-0230-4a1d-ad35-965a507b0ba3', word: '目标二', brandId: brand.id },
+]
 const video = {
   title: '用于测试的完整视频标题',
   author: '测试账号',
@@ -54,9 +60,14 @@ async function fixture(t, responses) {
     await rmdir(testDirectory)
   })
   const requests = []
-  const server = createServer((request, response) => {
+  const bodies = []
+  const server = createServer(async (request, response) => {
     const route = request.method + ' ' + request.url
+    let body = ''
+    request.setEncoding('utf8')
+    for await (const chunk of request) body += chunk
     requests.push(route)
+    if (body) bodies.push({ route, body: JSON.parse(body) })
     const payload = responses[route]
     response.writeHead(payload ? 200 : 404, { 'content-type': 'application/json' })
     response.end(JSON.stringify(payload ?? { detail: 'Unexpected test request' }))
@@ -65,44 +76,155 @@ async function fixture(t, responses) {
   await once(server, 'listening')
   t.after(() => new Promise((done) => server.close(done)))
 
+  async function rpc(method, params) {
+    const child = spawn(
+      process.execPath,
+      ['--import', isolateChild, serverScript],
+      {
+        env: {
+          ...process.env,
+          DOUDANA_TEST_DIRECTORY: testDirectory,
+          DOUDANA_BASE_URL: 'http://127.0.0.1:' + server.address().port,
+          DOUDANA_API_KEY: 'ddn_live_fixture',
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        timeout: 8000,
+        windowsHide: true,
+      },
+    )
+    let output = ''
+    let errors = ''
+    child.stdout.setEncoding('utf8').on('data', (chunk) => (output += chunk))
+    child.stderr.setEncoding('utf8').on('data', (chunk) => (errors += chunk))
+    const exited = once(child, 'close')
+    child.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) + '\n')
+    const [code] = await exited
+    assert.equal(code, 0, errors)
+    const message = JSON.parse(output)
+    assert.ifError(message.error)
+    return message.result
+  }
+
   return {
     requests,
+    bodies,
+    async list() {
+      return (await rpc('tools/list')).tools
+    },
     async call(name, args) {
-      const child = spawn(
-        process.execPath,
-        ['--import', isolateChild, serverScript],
-        {
-          env: {
-            ...process.env,
-            DOUDANA_TEST_DIRECTORY: testDirectory,
-            DOUDANA_BASE_URL: 'http://127.0.0.1:' + server.address().port,
-            DOUDANA_API_KEY: 'ddn_live_fixture',
-          },
-          stdio: ['pipe', 'pipe', 'pipe'],
-          timeout: 8000,
-          windowsHide: true,
-        },
-      )
-      let output = ''
-      let errors = ''
-      child.stdout.setEncoding('utf8').on('data', (chunk) => (output += chunk))
-      child.stderr.setEncoding('utf8').on('data', (chunk) => (errors += chunk))
-      const exited = once(child, 'close')
-      child.stdin.end(JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/call',
-        params: { name, arguments: args },
-      }) + '\n')
-      const [code] = await exited
-      assert.equal(code, 0, errors)
-      const message = JSON.parse(output)
-      assert.ifError(message.error)
-      assert.ok(!message.result.isError, message.result.content[0]?.text)
-      return message.result
+      const result = await rpc('tools/call', { name, arguments: args })
+      assert.ok(!result.isError, result.content[0]?.text)
+      return result
     },
   }
 }
+
+test('MCP lists saved targets and saves a primary target with alternatives', async (t) => {
+  const list = 'GET /blue-terms/words?page=2'
+  const add = 'POST /blue-terms/words'
+  const word = {
+    ...targetWords[0],
+    brand: brand.name,
+    alternatives: ['备选甲', '备选乙'],
+  }
+  const { list: tools, call, requests, bodies } = await fixture(t, {
+    [list]: { items: [word], page: 2, pageCount: 2, total: 16, brands: [brand] },
+    [add]: word,
+  })
+  const schemas = Object.fromEntries((await tools()).map((tool) => [tool.name, tool.inputSchema]))
+  assert.equal(schemas.doudana_words.properties.page.type, 'integer')
+  assert.deepEqual(schemas.doudana_add_word.required, ['word'])
+  assert.deepEqual(schemas.doudana_add_word.properties.alternatives.items, { type: 'string' })
+
+  const listing = (await call('doudana_words', { page: 2 })).content[0].text
+  assert.ok(listing.includes(word.word))
+  assert.ok(listing.includes('备选甲'))
+  assert.ok(listing.includes(brand.name))
+
+  const added = (await call('doudana_add_word', {
+    word: word.word,
+    alternatives: word.alternatives,
+    brandId: brand.id,
+  })).content[0].text
+  assert.ok(added.includes(word.word))
+  assert.ok(added.includes('备选乙'))
+  assert.deepEqual(requests, [list, add])
+  assert.deepEqual(bodies, [{
+    route: add,
+    body: { word: word.word, alternatives: '备选甲,备选乙', brandId: brand.id },
+  }])
+})
+
+test('MCP forwards existing multi-target selections and their brand to query and schedule', async (t) => {
+  const account = 'GET /account'
+  const query = 'POST /blue-terms/queries'
+  const schedule = 'POST /blue-terms/schedules'
+  const { list, call, requests, bodies } = await fixture(t, {
+    [account]: {
+      brands: [brand, otherBrand],
+      words: [
+        ...targetWords,
+        ...targetWords.map((target, index) => ({
+          id: 'other-word-' + index,
+          word: target.word,
+          brandId: otherBrand.id,
+        })),
+      ],
+    },
+    [query]: { id: runId, videoId, ...video, run: selected },
+    [schedule]: { id: runId, videoId, scheduleState: 'active' },
+  })
+  const schemas = Object.fromEntries((await list()).map((tool) => [tool.name, tool.inputSchema]))
+  for (const key of ['doudana_query', 'doudana_schedule']) {
+    assert.equal(schemas[key].properties.word.type, 'string')
+    assert.deepEqual(schemas[key].properties.words.items, { type: 'string' })
+    assert.equal(schemas[key].properties.brand.type, 'string')
+    assert.equal(schemas[key].properties.brandId.type, 'string')
+  }
+
+  const words = targetWords.map((target) => target.word)
+  const wordIds = targetWords.map((target) => target.id)
+  await call('doudana_query', { videoId, words, brand: brand.name })
+  await call('doudana_schedule', { videoId, words, brandId: brand.id, intervalMinutes: 30 })
+  await call('doudana_query', { videoId, word: words[0], brandId: brand.id })
+  await call('doudana_schedule', { videoId, word: words[0], brand: brand.name })
+  await assert.rejects(() => call('doudana_query', { videoId, word: words[0], words }))
+  assert.deepEqual(requests, [account, query, account, schedule, query, schedule])
+  assert.deepEqual(bodies, [
+    { route: query, body: { videoId, wordIds } },
+    { route: schedule, body: { videoId, wordIds, intervalMinutes: 30 } },
+    { route: query, body: { videoId, word: words[0], brandId: brand.id } },
+    { route: schedule, body: { videoId, word: words[0], brand: brand.name, intervalMinutes: 60 } },
+  ])
+})
+
+test('MCP schedule only combines primary targets from one brand and toggles an existing schedule directly', async (t) => {
+  const account = 'GET /account'
+  const toggle = 'PATCH /blue-terms/schedules/' + runId
+  const { call, requests, bodies } = await fixture(t, {
+    [account]: {
+      brands: [brand, otherBrand],
+      words: [
+        { ...targetWords[0], alternatives: ['备选甲'] },
+        { ...targetWords[1], brandId: otherBrand.id },
+      ],
+    },
+    [toggle]: { id: runId, enabled: false },
+  })
+  const words = targetWords.map((target) => target.word)
+  await assert.rejects(() => call('doudana_schedule', { videoId, words }), /同一品牌/)
+  await assert.rejects(
+    () => call('doudana_schedule', { videoId, words, brandId: brand.id }),
+    /尚未保存/,
+  )
+  await assert.rejects(
+    () => call('doudana_schedule', { videoId, words: [words[0], '备选甲'], brandId: brand.id }),
+    /尚未保存/,
+  )
+  await call('doudana_schedule', { scheduleId: runId, enabled: false })
+  assert.deepEqual(requests, [account, account, account, toggle])
+  assert.deepEqual(bodies, [{ route: toggle, body: { enabled: false } }])
+})
 
 test('MCP query immediately returns a resumable run ID with one POST', async (t) => {
   const route = 'POST /blue-terms/queries'

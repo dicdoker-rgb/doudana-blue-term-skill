@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,15 +25,18 @@ def parse_args(argv):
         token = argv[i]
         if token.startswith("--"):
             if "=" in token:
-                k, v = token[2:].split("=", 1)
-                flags[k] = v
+                key, value = token[2:].split("=", 1)
             else:
-                k = token[2:]
+                key = token[2:]
                 if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
-                    flags[k] = argv[i + 1]
+                    value = argv[i + 1]
                     i += 1
                 else:
-                    flags[k] = True
+                    value = True
+            if key in ("word", "alternative"):
+                flags.setdefault(key, []).append(value)
+            else:
+                flags[key] = value
         else:
             positional.append(token)
         i += 1
@@ -117,6 +121,90 @@ def api_request(cfg, method, path, body=None, extra_headers=None, timeout=30):
 
 def clean_inline(text):
     return re.sub(r"\s+", " ", str(text if text is not None else "—").replace("`", "'")).strip()
+
+
+def text_options(flags, name):
+    values = flags.get(name, [])
+    if any(not isinstance(value, str) or not value.strip() for value in values):
+        raise RuntimeError(f"请为 --{name} 提供非空文本。")
+    return [value.strip() for value in values]
+
+
+def brand_options(flags):
+    return {
+        target: flags[source]
+        for source, target in (("brand", "brand"), ("brand-id", "brandId"))
+        if isinstance(flags.get(source), str)
+    }
+
+
+def word_key(value):
+    return " ".join(unicodedata.normalize("NFKC", value).split()).lower()
+
+
+def target_word_payload(cfg, flags):
+    brand = brand_options(flags)
+    requested = {}
+    for word in text_options(flags, "word"):
+        requested.setdefault(word_key(word), word)
+    if len(requested) < 2:
+        if requested:
+            brand["word"] = next(iter(requested.values()))
+        return brand
+
+    account = api_request(cfg, "GET", "account")
+    brand_id = brand.get("brandId", "").strip().lower()
+    brand_name = brand.get("brand", "").strip().lower()
+    eligible_brands = account["brands"]
+    if brand_id:
+        eligible_brands = [
+            item for item in eligible_brands if item["id"].lower() == brand_id
+        ]
+    elif brand_name:
+        eligible_brands = [
+            item for item in eligible_brands if item["name"].strip().lower() == brand_name
+        ]
+    if not eligible_brands:
+        raise RuntimeError("当前账号没有匹配的可用品牌，请核对 --brand 或 --brand-id。")
+
+    words_by_brand = {item["id"]: {} for item in eligible_brands}
+    for item in account["words"]:
+        if item["brandId"] in words_by_brand:
+            words_by_brand[item["brandId"]][word_key(item["word"])] = item["id"]
+
+    brand_matches = [
+        saved for saved in words_by_brand.values() if requested.keys() <= saved.keys()
+    ]
+    if len(brand_matches) == 1:
+        return {"wordIds": [brand_matches[0][key] for key in requested]}
+    if len(brand_matches) > 1:
+        raise RuntimeError("同一组目标词在多个品牌下均已保存，请用 --brand 或 --brand-id 指定。")
+    missing = [
+        word
+        for key, word in requested.items()
+        if not any(key in saved for saved in words_by_brand.values())
+    ]
+    if missing:
+        raise RuntimeError(
+            "请先用 add-word 保存目标词 " + "、".join(f"「{word}」" for word in missing) + "。"
+        )
+    raise RuntimeError("这些目标词分属不同品牌，请选择同一品牌下已保存的词。")
+
+
+def render_words_md(result):
+    page = result["page"]
+    page_count = result["pageCount"]
+    total = result["total"]
+    lines = [f"### 已保存目标词（第 {page} / {page_count} 页，共 {total} 个）", ""]
+    for item in result["items"]:
+        line = f"- **{clean_inline(item['word'])}** ｜ 品牌 {clean_inline(item.get('brand'))}"
+        alternatives = item.get("alternatives") or []
+        if alternatives:
+            line += f" ｜ {len(alternatives)} 个备选词"
+        lines.append(line)
+    if not result["items"]:
+        lines.append("当前没有已保存的目标词。")
+    return "\n".join(lines)
 
 
 def pct_text(part, total):
@@ -344,9 +432,11 @@ def main():
                 "account",
                 "videos [--page 1] [--status matched|unmatched|checking|failed] [--q <词>] [--details] [--json]",
                 "video --video-id <#1|uuid>",
-                "query [--url <口令或链接>] [--video-id <#1|uuid>] [--word <词>] [--wait]",
+                "words [--page 1] [--json]",
+                "add-word --word <词> [--brand <品牌>|--brand-id <UUID>] [--alternative <备选词>]...",
+                "query [--url <口令或链接>] [--video-id <#1|uuid>] [--word <词>]... [--wait]",
                 "query-status --run-id <任务 ID>",
-                "schedule [--url <链接>] [--video-id <#1|uuid>] --word <词> [--interval 60]",
+                "schedule [--url <链接>] [--video-id <#1|uuid>] --word <词> [--word <词>]... [--interval 60]",
                 "schedule-toggle --id <scheduleId> --enabled <true|false>",
                 "real-search-quote --video-id <#1|uuid> [--quantity 20]",
                 "real-search-order --video-id <#1|uuid> --quantity <N> --confirm",
@@ -393,6 +483,27 @@ def main():
             }, ensure_ascii=False, indent=2))
         return
 
+    if cmd == "words":
+        params = urllib.parse.urlencode({"page": flags.get("page") or 1})
+        result = api_request(cfg, "GET", f"blue-terms/words?{params}")
+        summary = render_words_md(result)
+        output = result if full_json else {k: result[k] for k in ("page", "pageCount", "total")}
+        print(json.dumps({"summaryMarkdown": summary, **output}, ensure_ascii=False, indent=2))
+        return
+
+    if cmd == "add-word":
+        words = text_options(flags, "word")
+        if len(words) != 1:
+            raise RuntimeError("每次只保存一个目标词，请传一个 --word。")
+        alternatives = text_options(flags, "alternative")
+        body = {"word": words[0], **brand_options(flags)}
+        if alternatives:
+            body["alternatives"] = ",".join(alternatives)
+        result = api_request(cfg, "POST", "blue-terms/words", body)
+        summary = f"### 已保存目标词 · {clean_inline(result['word'])}"
+        print(json.dumps({"summaryMarkdown": summary, **result}, ensure_ascii=False, indent=2))
+        return
+
     if cmd == "videos":
         params = {}
         for k in ("page", "status", "view", "q"):
@@ -433,12 +544,7 @@ def main():
             body["url"] = flags["url"]
         if isinstance(flags.get("video-id"), str):
             body["videoId"] = resolve_video_ref(flags["video-id"])
-        if isinstance(flags.get("word"), str):
-            body["word"] = flags["word"]
-        if isinstance(flags.get("brand"), str):
-            body["brand"] = flags["brand"]
-        if isinstance(flags.get("brand-id"), str):
-            body["brandId"] = flags["brand-id"]
+        body.update(target_word_payload(cfg, flags))
         req_id = str(flags.get("idempotency-key") or uuid.uuid4())
         submitted = api_request(cfg, "POST", "blue-terms/queries", body, {"Idempotency-Key": req_id})
 
@@ -466,9 +572,7 @@ def main():
             body["url"] = flags["url"]
         if isinstance(flags.get("video-id"), str):
             body["videoId"] = resolve_video_ref(flags["video-id"])
-        for src, dst in (("word", "word"), ("brand", "brand"), ("brand-id", "brandId")):
-            if isinstance(flags.get(src), str):
-                body[dst] = flags[src]
+        body.update(target_word_payload(cfg, flags))
         print(json.dumps(api_request(cfg, "POST", "blue-terms/schedules", body), ensure_ascii=False, indent=2))
         return
 

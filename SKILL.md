@@ -1,6 +1,6 @@
 ---
 name: doudana-blue-term
-description: 查询与管理 Doudana 抖音视频评论区置顶蓝词（大家都在搜）监控及真人搜下单。当用户查看关注视频蓝词、检查掉词、测抖音口令/链接蓝词比例、管理定时监控或下真人搜时使用。
+description: 查询与管理 Doudana 抖音视频评论区置顶蓝词。适用于关注巡检、按一个或多个目标词核验视频、管理目标词和备选词、定时监控及真人搜下单。
 metadata:
   openclaw:
     requires:
@@ -16,6 +16,8 @@ metadata:
   node "<技能目录>/scripts/doudana.mjs" <command> [options]
   ```
 - **首次未绑定密钥**（`401` 或提示未配置）：先自我介绍（4项能力：关注巡检、口令测词、定时监控、真人搜补量），并引导前往 `https://doudana.com/ai-assistant` 生成 `ddn_live_xxx` 密钥，拿到后运行 `setup --key ddn_live_xxx` 绑定并提醒余额状态（若余额 `< ¥5.00`，提示“查词免费，用定时或真人搜请前往 `https://doudana.com/points` 充值”）。
+- 看词库或选词用 `doudana_words`，只保存新主词和备选词用 `doudana_add_word`。需要按多个主词查同一条视频时，把同品牌已保存的主词一次传给 `doudana_query` 的 `words`。备选词自动参与命中。若有品牌歧义，请用户选品牌。已有视频复查可以省略目标词。
+- 查词时指定一个新词，站点会同时保存它。收到多个未保存的词时，按用户的意思添加，成功后再提交同一轮查询。
 
 ## 2. 极速输出规范（直接复用 `summaryMarkdown`，不复读冗余信息）
 1. 直接展示工具摘要。巡检默认每条视频一行。要看一条就用 `doudana_video`，用户要展开本页才传 `details: true`。详细模式完整展示标题、出词和占比。模板见 [references/templates.md](references/templates.md)。
@@ -28,7 +30,10 @@ metadata:
 - `setup --key "ddn_live_xxx"` — 绑定密钥并输出自我介绍与余额/充值提醒
 - `account` — 查看账户余额、单价参考与充值提醒
 - `videos [--page 1] [--status matched|unmatched|checking|failed] [--q "词"] [--details]` — 关注视频巡检
+- `words [--page 1]` — 查看主词、备选词和品牌
+- `add-word --word "主词" [--brand "品牌"] [--alternative "备选词"]...` — 保存目标词
 - `query --url "抖音口令或链接" --word "目标蓝词" [--wait]` 或 `query --video-id <id>` — 提交新查询
+- `query --video-id '#1' --word "主词 A" --word "主词 B"` — 同一轮查多个已保存的同品牌主词，定时监控同样支持重复传 `--word`
 - `query-status --run-id <任务编号>` — 查看指定查询进度或结果
 - `schedule --url "链接" --word "词" --interval 60` / `schedule-toggle --id <id> --enabled false`
 - `real-search-quote --video-id <id> --quantity 20` → 确认后 `real-search-order --video-id <id> --quantity 20 --confirm`

@@ -13,20 +13,29 @@ const REFS_FILE = join(CONFIG_DIR, 'refs.json')
 function parseArgs(argv) {
   const positional = []
   const flags = {}
+  const repeatable = new Set(['word', 'alternative'])
+  function setFlag(key, value) {
+    if (repeatable.has(key)) {
+      const values = (flags[key] ??= [])
+      values.push(value)
+    } else {
+      flags[key] = value
+    }
+  }
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i]
     if (token.startsWith('--')) {
       const eq = token.indexOf('=')
       if (eq !== -1) {
-        flags[token.slice(2, eq)] = token.slice(eq + 1)
+        setFlag(token.slice(2, eq), token.slice(eq + 1))
       } else {
         const key = token.slice(2)
         const next = argv[i + 1]
         if (next !== undefined && !next.startsWith('--')) {
-          flags[key] = next
+          setFlag(key, next)
           i += 1
         } else {
-          flags[key] = true
+          setFlag(key, true)
         }
       }
     } else {
@@ -117,6 +126,70 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 function cleanInline(text) {
   return String(text ?? '—').replace(/`/g, "'").replace(/\s+/g, ' ').trim()
+}
+
+function wordKey(value) {
+  return value.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase()
+}
+
+function readWordNames(values) {
+  const names = new Map()
+  for (const value of values) {
+    if (typeof value !== 'string' || !wordKey(value)) {
+      throw new Error('每个目标词都需要填写名称。')
+    }
+    const key = wordKey(value)
+    if (!names.has(key)) names.set(key, value.trim())
+  }
+  return names
+}
+
+async function targetWordFields(cfg, { word, words, brand, brandId }) {
+  const brandFields = {
+    ...(brand ? { brand } : {}),
+    ...(brandId ? { brandId } : {}),
+  }
+  if (words === undefined) {
+    if (word === undefined) return brandFields
+    const [name] = readWordNames([word]).values()
+    return { word: name, ...brandFields }
+  }
+  if (word !== undefined || !Array.isArray(words) || words.length === 0) {
+    throw new Error('请用 word 指定单个目标词，或用 words 指定一组目标词。')
+  }
+  const names = readWordNames(words)
+  const account = await apiRequest(cfg, 'GET', 'account')
+  const brands = account.brands.filter((item) =>
+    (!brandId || item.id === brandId.trim().toLowerCase()) &&
+    (!brand || item.name.trim().toLowerCase() === brand.trim().toLowerCase())
+  )
+  if (!brands.length) throw new Error('找不到指定品牌，请查看账号关联的品牌。')
+  const matches = brands.map((item) => ({
+    name: item.name,
+    words: new Map(account.words
+      .filter((entry) => entry.brandId === item.id)
+      .map((entry) => [wordKey(entry.word), entry.id])),
+  }))
+  const missing = [...names].filter(([key]) =>
+    !matches.some((item) => item.words.has(key))
+  ).map(([, name]) => name)
+  if (missing.length) {
+    throw new Error('目标词尚未保存：' + missing.join('、') + '。请先添加。')
+  }
+  const candidates = matches.filter((item) =>
+    [...names.keys()].every((key) => item.words.has(key))
+  )
+  if (!candidates.length) throw new Error('请选同一品牌下的目标词。')
+  if (candidates.length > 1) {
+    throw new Error('多个品牌都有这些目标词，请指定品牌：' +
+      candidates.map((item) => item.name).join('、') + '。')
+  }
+  return { wordIds: [...names.keys()].map((key) => candidates[0].words.get(key)) }
+}
+
+function formatWord(word) {
+  const alternatives = word.alternatives.map(cleanInline).join('、')
+  return cleanInline(word.word) + (alternatives ? '（备选词 ' + alternatives + '）' : '')
 }
 
 function pctText(part, total) {
@@ -377,6 +450,38 @@ export async function runAction(command, params = {}) {
     }
   }
 
+  if (command === 'words') {
+    const paramsPage = new URLSearchParams({ page: String(params.page ?? 1) })
+    const res = await apiRequest(cfg, 'GET', 'blue-terms/words?' + paramsPage)
+    const lines = res.items.map((item) =>
+      '- ' + formatWord(item) + (item.brand ? ' · ' + cleanInline(item.brand) : '')
+    )
+    const summaryMarkdown = [
+      '目标词共 ' + res.total + ' 个 · 第 ' + res.page + '/' + res.pageCount + ' 页',
+      ...lines,
+    ].join('\n')
+    if (fullJson) return { summaryMarkdown, ...res }
+    return { summaryMarkdown, page: res.page, pageCount: res.pageCount, total: res.total }
+  }
+
+  if (command === 'add-word') {
+    if (params.words !== undefined || typeof params.word !== 'string' || !wordKey(params.word)) {
+      throw new Error('添加目标词时请指定一个主词。')
+    }
+    const body = { word: params.word.trim() }
+    if (params.brand) body.brand = params.brand
+    if (params.brandId) body.brandId = params.brandId
+    if (params.alternatives !== undefined) {
+      if (!Array.isArray(params.alternatives) ||
+          !params.alternatives.every((value) => typeof value === 'string' && value.trim())) {
+        throw new Error('每个备选词都需要填写名称。')
+      }
+      if (params.alternatives.length) body.alternatives = params.alternatives.join(',')
+    }
+    const saved = await apiRequest(cfg, 'POST', 'blue-terms/words', body)
+    return { summaryMarkdown: '已保存目标词 ' + formatWord(saved), ...saved }
+  }
+
   if (command === 'videos') {
     const qsParams = new URLSearchParams()
     if (params.page) qsParams.set('page', String(params.page))
@@ -411,12 +516,9 @@ export async function runAction(command, params = {}) {
   }
 
   if (command === 'query') {
-    const body = {}
+    const body = await targetWordFields(cfg, params)
     if (params.url) body.url = String(params.url)
     if (params.videoId) body.videoId = resolveVideoRef(params.videoId)
-    if (params.word) body.word = String(params.word)
-    if (params.brand) body.brand = String(params.brand)
-    if (params.brandId) body.brandId = String(params.brandId)
     const requestId = params.idempotencyKey || randomUUID()
 
     const submitted = await apiRequest(cfg, 'POST', 'blue-terms/queries', body, {
@@ -443,12 +545,12 @@ export async function runAction(command, params = {}) {
   }
 
   if (command === 'schedule') {
-    const body = { intervalMinutes: Number(params.intervalMinutes || 60) }
+    const body = {
+      ...await targetWordFields(cfg, params),
+      intervalMinutes: Number(params.intervalMinutes || 60),
+    }
     if (params.url) body.url = String(params.url)
     if (params.videoId) body.videoId = resolveVideoRef(params.videoId)
-    if (params.word) body.word = String(params.word)
-    if (params.brand) body.brand = String(params.brand)
-    if (params.brandId) body.brandId = String(params.brandId)
     return apiRequest(cfg, 'POST', 'blue-terms/schedules', body)
   }
 
@@ -524,11 +626,13 @@ async function cliMain() {
           commands: [
             'setup --key <ddn_live_xxx>',
             'account',
+            'words [--page 1] [--json]',
+            'add-word --word <主词> [--brand <品牌>] [--alternative <备选词>]...',
             'videos [--page 1] [--status matched|unmatched|checking|failed] [--q <词>] [--details] [--json]',
             'video --video-id <#1|uuid>',
-            'query [--url <口令或链接>] [--video-id <#1|uuid>] [--word <词>] [--wait]',
+            'query [--url <口令或链接>] [--video-id <#1|uuid>] [--word <词>]... [--brand <品牌>] [--wait]',
             'query-status --run-id <任务 ID>',
-            'schedule [--url <链接>] [--video-id <#1|uuid>] --word <词> [--interval 60]',
+            'schedule [--url <链接>] [--video-id <#1|uuid>] --word <词>... [--brand <品牌>] [--interval 60]',
             'schedule-toggle --id <scheduleId> --enabled <true|false>',
             'real-search-quote --video-id <#1|uuid> [--quantity 20]',
             'real-search-order --video-id <#1|uuid> --quantity <N> --confirm',
@@ -552,7 +656,9 @@ async function cliMain() {
     details: Boolean(flags.details),
     videoId: flags['video-id'] ?? (['video', 'real-search-quote', 'real-search-order'].includes(command) ? positional[0] : undefined),
     url: flags.url,
-    word: flags.word,
+    word: flags.word?.length === 1 ? flags.word[0] : undefined,
+    words: flags.word?.length > 1 ? flags.word : undefined,
+    alternatives: flags.alternative,
     brand: flags.brand,
     brandId: flags['brand-id'],
     wait: Boolean(flags.wait),
