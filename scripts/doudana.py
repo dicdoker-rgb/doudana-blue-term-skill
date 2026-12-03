@@ -255,14 +255,14 @@ def render_account_welcome_md(account, is_first_setup=False):
     real_search_yuan = pricing.get("realSearchUnitYuan") or "待定"
     low_balance = balance_cents < 500
     title_line = (
-        "### 👋 绑定成功！我是您的抖达那蓝词监控与真人搜助手"
+        "### 👋 绑定成功！我是您的 Doudana 蓝词监控与真人搜助手"
         if is_first_setup
-        else "### 👋 抖达那蓝词监控与真人搜助手 · 账户概览"
+        else "### 👋 Doudana 蓝词监控与真人搜助手 · 账户概览"
     )
     lines = [
         title_line,
         "",
-        "已为您接通抖达那真机蓝词监测系统，以后无需来回切换网页，在这里用自然语言就能随时使唤我：",
+        "已为您接通 Doudana 真机蓝词监测系统，以后无需来回切换网页，在这里用自然语言就能随时使唤我：",
         "- **📊 关注列表日常巡检**：随时汇总关注视频的目标蓝词命中占比、掉词预警与全部真实出词分布；",
         "- **🎯 丢链接/口令即时测词**：直接发我一条抖音分享口令或作品链接，真机实时核验评论区置顶出词；",
         "- **⏱️ 定时监控管理**：一键为重点视频开启、调整或暂停定时蓝词追踪；",
@@ -273,7 +273,7 @@ def render_account_welcome_md(account, is_first_setup=False):
     ]
     if low_balance:
         lines.append(
-            f"- **💡 余额与充值提醒**：当前余额仅 `{balance_yuan}`。**查看关注列表与即时查蓝词完全免费**；如需使用定时监控或真人搜补量，请先前往 [抖达那 · 余额充值](https://doudana.com/points) 充值，以免任务无法开启。"
+            f"- **💡 余额与充值提醒**：当前余额仅 `{balance_yuan}`。**查看关注列表与即时查蓝词完全免费**；如需使用定时监控或真人搜补量，请先前往 [Doudana · 余额充值](https://doudana.com/points) 充值，以免任务无法开启。"
         )
     else:
         lines.append("- **✅ 账户状态**：余额充足，各项查词、定时监控与真人搜下单均可正常使用。")
@@ -285,7 +285,7 @@ def render_quote_md(q):
     afford = (
         "✅ 余额充足"
         if q.get("canAfford")
-        else "❌ 余额不足，请前往 [抖达那 · 余额充值](https://doudana.com/points) 充值"
+        else "❌ 余额不足，请前往 [Doudana · 余额充值](https://doudana.com/points) 充值"
     )
     return "\n".join([
         "### 🧾 真人搜补量 · 下单前确认单",
@@ -345,7 +345,7 @@ def main():
         key = str(flags.get("key") or (pos[0] if pos else "")).strip()
         base_url = str(flags.get("base-url") or DEFAULT_BASE_URL).strip().rstrip("/")
         if not key.startswith("ddn_live_"):
-            raise RuntimeError("请提供以 ddn_live_ 开头的有效抖达那 API Key。")
+            raise RuntimeError("请提供以 ddn_live_ 开头的有效 Doudana API Key。")
         is_first_setup = not CONFIG_FILE.is_file()
         cfg = {"apiKey": key, "baseUrl": base_url}
         account = api_request(cfg, "GET", "account")

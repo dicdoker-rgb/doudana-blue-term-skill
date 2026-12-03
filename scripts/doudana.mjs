@@ -249,13 +249,13 @@ function renderAccountWelcomeMarkdown(account, isFirstSetup = false) {
   const realSearchYuan = account?.pricing?.realSearchUnitYuan || '待定'
   const lowBalance = balanceCents < 500
   const titleLine = isFirstSetup
-    ? '### 👋 绑定成功！我是您的抖达那蓝词监控与真人搜助手'
-    : '### 👋 抖达那蓝词监控与真人搜助手 · 账户概览'
+    ? '### 👋 绑定成功！我是您的 Doudana 蓝词监控与真人搜助手'
+    : '### 👋 Doudana 蓝词监控与真人搜助手 · 账户概览'
 
   const lines = [
     titleLine,
     '',
-    '已为您接通抖达那真机蓝词监测系统，以后无需来回切换网页，在这里用自然语言就能随时使唤我：',
+    '已为您接通 Doudana 真机蓝词监测系统，以后无需来回切换网页，在这里用自然语言就能随时使唤我：',
     '- **📊 关注列表日常巡检**：随时汇总关注视频的目标蓝词命中占比、掉词预警与全部真实出词分布；',
     '- **🎯 丢链接/口令即时测词**：直接发我一条抖音分享口令或作品链接，真机实时核验评论区置顶出词；',
     '- **⏱️ 定时监控管理**：一键为重点视频开启、调整或暂停定时蓝词追踪；',
@@ -267,7 +267,7 @@ function renderAccountWelcomeMarkdown(account, isFirstSetup = false) {
 
   if (lowBalance) {
     lines.push(
-      `- **💡 余额与充值提醒**：当前余额仅 \`${balanceYuan}\`。**查看关注列表与即时查蓝词完全免费**；如需使用定时监控或真人搜补量，请先前往 [抖达那 · 余额充值](https://doudana.com/points) 充值，以免任务无法开启。`
+      `- **💡 余额与充值提醒**：当前余额仅 \`${balanceYuan}\`。**查看关注列表与即时查蓝词完全免费**；如需使用定时监控或真人搜补量，请先前往 [Doudana · 余额充值](https://doudana.com/points) 充值，以免任务无法开启。`
     )
   } else {
     lines.push('- **✅ 账户状态**：余额充足，各项查词、定时监控与真人搜下单均可正常使用。')
@@ -284,7 +284,7 @@ function escapeInlineName(text) {
 function renderQuoteMarkdown(q) {
   const affordText = q.canAfford
     ? '✅ 余额充足'
-    : '❌ 余额不足，请前往 [抖达那 · 余额充值](https://doudana.com/points) 充值'
+    : '❌ 余额不足，请前往 [Doudana · 余额充值](https://doudana.com/points) 充值'
   return [
     '### 🧾 真人搜补量 · 下单前确认单',
     `- **搜索目标词**：\`${q.targetWord || '未设置'}\``,
@@ -329,7 +329,7 @@ async function main() {
       .trim()
       .replace(/\/+$/, '')
     if (!key.startsWith('ddn_live_')) {
-      throw new Error('请提供以 ddn_live_ 开头的有效抖达那 API Key。')
+      throw new Error('请提供以 ddn_live_ 开头的有效 Doudana API Key。')
     }
     const isFirstSetup = !existsSync(CONFIG_FILE)
     const cfg = { apiKey: key, baseUrl }

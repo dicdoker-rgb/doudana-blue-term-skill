@@ -1,4 +1,4 @@
-# 抖达那蓝词助手 Skill（Doudana Blue-Term & Real-Search Skill）
+# Doudana 蓝词助手 Skill（Doudana Blue-Term & Real-Search Skill）
 
 一键让你的 AI 助手（**腾讯 WorkBuddy / Claude Code / Cursor / Codex / OpenClaw**）随时查询你关注的抖音视频评论区置顶蓝词（「大家都在搜」）展现占比、即时测蓝词、按需补真人搜。
 
@@ -59,7 +59,7 @@
 ## 快速开始（3 步接入）
 
 ### 第 1 步：获取专属 API Key
-登录 [抖达那工作台 · AI 助手与开放接口](https://doudana.com/ai-assistant)，点击 **「一键生成专属 Key」** 获取 `ddn_live_xxx` 密钥。
+登录 [Doudana 工作台 · AI 助手与开放接口](https://doudana.com/ai-assistant)，点击 **「一键生成专属 Key」** 获取 `ddn_live_xxx` 密钥。
 
 ### 第 2 步：安装技能包
 
@@ -67,7 +67,7 @@
 1. 点击下载最新技能包 👉 [**doudana-blue-term-skill.zip**](https://github.com/dicdoker-rgb/doudana-blue-term-skill/releases/latest/download/doudana-blue-term-skill.zip)
 2. 打开 WorkBuddy → 左侧 **「技能（Skills）」** → 点击 **「添加技能」**，将 `.zip` 压缩包拖入即可完成安装。
 3. 在对话框发送一句话完成绑定：
-   > 将我的抖达那 API Key 配置为 `ddn_live_你的密钥`，并帮我查看当前关注的视频蓝词情况。
+   > 将我的 Doudana API Key 配置为 `ddn_live_你的密钥`，并帮我查看当前关注的视频蓝词情况。
 
 #### 方式 B：Claude Code / Cursor / Codex / 命令行一键安装
 直接把下面这句话发给你的 AI 助手：
