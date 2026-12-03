@@ -8,6 +8,16 @@ import { fileURLToPath } from 'node:url'
 const DEFAULT_BASE_URL = 'https://doudana.com/api/v1'
 const queryWaitMs = 45_000
 const queryPollMs = 3_000
+const chinaDateTime = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+})
 const CONFIG_DIR = join(homedir(), '.doudana')
 const CONFIG_FILE = join(CONFIG_DIR, 'config.json')
 const REFS_FILE = join(CONFIG_DIR, 'refs.json')
@@ -107,7 +117,7 @@ export async function apiRequest(cfg, method, path, body, extraHeaders = {}, sig
     method,
     headers: {
       Accept: 'application/json',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.2',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.3',
       Authorization: `Bearer ${cfg.apiKey}`,
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...extraHeaders,
@@ -200,13 +210,30 @@ function pctText(part, total) {
   return Number.isInteger(val) ? `${val}%` : `${val.toFixed(1)}%`
 }
 
-function formatEngagementLine(eng) {
-  if (!eng) return '- **互动数据**：暂无'
-  return `- **互动数据**：👍 点赞 \`${eng.likes ?? '0'}\` · 💬 评论 \`${eng.comments ?? '0'}\` · ⭐ 收藏 \`${eng.favorites ?? '0'}\` · ↗️ 分享 \`${eng.shares ?? '0'}\``
+function signedDelta(change, suffix = '', approximate = false) {
+  if (!Number.isFinite(change) || change === 0) return ''
+  return ` **(${approximate ? '约 ' : ''}${change > 0 ? '+' : ''}${change}${suffix})**`
 }
 
-function statusText(checking, rate, fallbackStatus) {
-  if (checking) return '⏳ 采集中'
+function formatEngagementLine(engagement, comparison) {
+  const metrics = [
+    ['likes', '👍 点赞'],
+    ['comments', '💬 评论'],
+    ['favorites', '⭐ 收藏'],
+    ['shares', '↗️ 分享'],
+  ]
+  const values = metrics.map(([key, label]) => {
+    const value = engagement?.[key]
+    const known = value != null && value !== ''
+    const delta = known
+      ? signedDelta(comparison?.engagement?.[key], '', comparison?.approximateEngagement?.includes(key))
+      : ''
+    return `${label} \`${known ? value : '—'}\`${delta}`
+  })
+  return '- **互动数据**：' + values.join(' · ')
+}
+
+function statusText(rate, fallbackStatus) {
   if (rate == null) return `⚪ ${fallbackStatus || '待查'}`
   if (rate >= 80) return `🟢 稳定命中（**${rate}%**）`
   if (rate > 0) return `🟡 波动命中（**${rate}%**）`
@@ -247,14 +274,21 @@ function extractTermRatios(dist) {
   return list
 }
 
-function renderSingleVideoBlock({ index, title, author, url, target, checking, rate, fallbackStatus, engagement, termRatios, statusOverride }) {
+function renderSingleVideoBlock({
+  index, title, author, url, target, rate, fallbackStatus, engagement, termRatios,
+  statusOverride, capturedAt, comparison,
+}) {
   const prefix = index != null ? `#${index} ` : ''
   const authorPart = author ? `@${cleanInline(author)} · ` : ''
   const linkPart = url ? `[查看作品](${url})` : ''
   const metaParen = authorPart || linkPart ? `（${authorPart}${linkPart}）` : ''
-  const status = statusOverride ?? statusText(checking, rate, fallbackStatus)
+  const delta = rate == null ? '' : signedDelta(comparison?.hitRatePoints, ' 个百分点')
+  const status = statusOverride ?? (statusText(rate, fallbackStatus) + delta)
   const line1 = `**${prefix}《${cleanInline(title)}》**${metaParen} ｜ **目标词**：\`${cleanInline(target || '未设')}\` ｜ **状态**：${status}`
-  const line2 = formatEngagementLine(engagement)
+  const line2 = formatEngagementLine(engagement, comparison)
+  const time = Number.isFinite(capturedAt)
+    ? [`- **采集时间**：${chinaDateTime.format(capturedAt)}`]
+    : []
   const termLines = termRatios.length
     ? termRatios.map((item, idx) =>
         item.isAbsent
@@ -262,7 +296,7 @@ function renderSingleVideoBlock({ index, title, author, url, target, checking, r
           : `- **出词 ${idx + 1}**：\`${cleanInline(item.word)}\` —— **${item.ratio}**`
       )
     : ['- **出词情况**：暂无出词记录']
-  return [line1, line2, ...termLines].join('\n')
+  return [line1, line2, ...time, ...termLines].join('\n')
 }
 
 export function renderVideosMarkdown(res, { details = false } = {}) {
@@ -271,7 +305,7 @@ export function renderVideosMarkdown(res, { details = false } = {}) {
   if (!items.length) return `${header}\n\n没有符合条件的监控视频。`
 
   const blocks = items.map((it, idx) => {
-    const state = it.status || (it.checking ? '查询中' : '待查')
+    const state = it.checking || isPendingStatus(it.status) ? '查询中' : it.status || '待查'
     const rate = it.hitRatePercent
     const status = rate == null ? state : `${state} ${rate}%`
     if (!details) {
@@ -305,8 +339,9 @@ export function buildVideoRefs(items) {
 }
 
 export function renderQueryMarkdown(res) {
+  if (res.checking) return res.submitted ? '已提交，查询中。' : '查询中。'
   const run = res.run
-  const result = res.checking ? null : run?.result
+  const result = run?.result
   const rate =
     result?.targetHitPercent != null
       ? result.targetHitPercent
@@ -319,35 +354,42 @@ export function renderQueryMarkdown(res) {
     author: res.author,
     url: res.url,
     target: run?.target,
-    checking: res.checking,
     rate,
     fallbackStatus: run?.status,
     engagement: result?.engagement,
+    capturedAt: result?.capturedAt,
+    comparison: res.comparison,
     termRatios: extractTermRatios(result),
   })
   const reason = run?.failureReason ? `\n- **失败原因**：${cleanInline(run.failureReason)}` : ''
   return `### 🎯 抖音评论区置顶蓝词 · 核验播报\n\n${block}${reason}`
 }
 
-function queryIsPending(query) {
-  return ['排队中', '查询中', 'queued', 'pending', 'checking', 'running'].includes(query.run?.status)
+function isPendingStatus(status) {
+  return ['排队中', '采集中', '查询中', 'queued', 'pending', 'checking', 'running'].includes(status)
 }
 
-function formatQueryResult(query, fullJson, pollError) {
+function queryIsPending(query) {
+  return isPendingStatus(query.run?.status)
+}
+
+function formatQueryResult(query, fullJson, { submitted, pollError, pollRetryable } = {}) {
   const checking = queryIsPending(query)
   const followup = {
     ...(checking ? { resumeCommand: 'query-status --run-id ' + query.id } : {}),
     ...(pollError ? { pollError } : {}),
+    ...(pollRetryable ? { pollRetryable: true } : {}),
   }
-  const summary = renderQueryMarkdown({ ...query, checking })
+  const status = checking ? '查询中' : query.run?.status ?? null
+  const summary = renderQueryMarkdown({ ...query, checking, submitted })
   const summaryMarkdown = pollError ? summary + '\n\n读取进度失败：' + cleanInline(pollError) : summary
-  if (fullJson) return { summaryMarkdown, ...query, checking, ...followup }
+  if (fullJson) return { summaryMarkdown, ...query, checking, status, ...followup }
   return {
     summaryMarkdown,
     id: query.id,
     videoId: query.videoId,
     checking,
-    status: query.run?.status ?? null,
+    status,
     ...followup,
   }
 }
@@ -369,9 +411,14 @@ function readQueryWaitMs(value) {
   return duration
 }
 
-async function waitForQuery(cfg, initial, deadline, fullJson) {
+function retryableStatusError(error) {
+  return error instanceof TypeError || error?.name === 'TimeoutError' || error?.status === 429 || error?.status >= 500
+}
+
+async function waitForQuery(cfg, initial, deadline, fullJson, submitted = false) {
   let latest = initial
   let pollError
+  let pollRetryable = false
   while (queryIsPending(latest) && performance.now() + queryPollMs < deadline) {
     await sleep(queryPollMs)
     const remaining = Math.floor(deadline - performance.now())
@@ -380,14 +427,15 @@ async function waitForQuery(cfg, initial, deadline, fullJson) {
     try {
       latest = await getQueryStatus(cfg, initial.id, initial.videoId, signal)
       pollError = undefined
+      pollRetryable = false
     } catch (error) {
       if (signal.aborted && remaining <= 30_000) break
       pollError = error instanceof Error ? error.message : String(error)
-      const retryable = signal.aborted || error instanceof TypeError || error?.status === 429 || error?.status >= 500
-      if (!retryable) break
+      pollRetryable = signal.aborted || retryableStatusError(error)
+      if (!pollRetryable) break
     }
   }
-  return formatQueryResult(latest, fullJson, pollError)
+  return formatQueryResult(latest, fullJson, { submitted, pollError, pollRetryable })
 }
 
 export function renderAccountWelcomeMarkdown(account, isFirstSetup = false) {
@@ -566,6 +614,7 @@ export async function runAction(command, params = {}) {
         status: null,
         resumeCommand: 'query-status --run-id ' + runId,
         pollError,
+        ...(retryableStatusError(error) ? { pollRetryable: true } : {}),
       }
     }
     return params.wait === false
@@ -584,9 +633,12 @@ export async function runAction(command, params = {}) {
       'Idempotency-Key': requestId,
     })
 
+    if (timeout > 0 && queryIsPending(submitted)) {
+      params.onQueryAccepted?.({ id: submitted.id, status: '查询中', checking: true })
+    }
     return timeout === 0
-      ? formatQueryResult(submitted, fullJson)
-      : waitForQuery(cfg, submitted, performance.now() + timeout, fullJson)
+      ? formatQueryResult(submitted, fullJson, { submitted: true })
+      : waitForQuery(cfg, submitted, performance.now() + timeout, fullJson, true)
   }
 
   if (command === 'schedule') {

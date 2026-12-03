@@ -4,7 +4,7 @@ import { renderQueryMarkdown, runAction } from './doudana.mjs'
 
 const SERVER_INFO = {
   name: 'doudana-blue-term',
-  version: '1.1.2',
+  version: '1.1.3',
 }
 
 const BRAND_FIELDS = {
@@ -172,7 +172,7 @@ function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\n')
 }
 
-async function handleToolCall(name, args = {}) {
+async function handleToolCall(name, args = {}, progressToken) {
   let result
   switch (name) {
     case 'doudana_setup':
@@ -214,12 +214,15 @@ async function handleToolCall(name, args = {}) {
       const summaryMarkdown = renderQueryMarkdown({ ...video, run, checking: false })
       result = {
         summaryMarkdown: video.checking
-          ? `${summaryMarkdown}\n\n另有一轮核验正在采集。`
+          ? `${summaryMarkdown}\n\n另有一轮核验正在查询。`
           : summaryMarkdown,
       }
       break
     }
-    case 'doudana_query':
+    case 'doudana_query': {
+      const wantsProgress =
+        args.wait !== false &&
+        (typeof progressToken === 'string' || Number.isInteger(progressToken))
       result = await runAction('query', {
         url: args.url,
         videoId: args.videoId,
@@ -228,8 +231,23 @@ async function handleToolCall(name, args = {}) {
         brand: args.brand,
         brandId: args.brandId,
         wait: args.wait,
+        onQueryAccepted: wantsProgress
+          ? ({ id, checking }) => {
+              if (!checking) return
+              send({
+                jsonrpc: '2.0',
+                method: 'notifications/progress',
+                params: {
+                  progressToken,
+                  progress: 1,
+                  message: `已提交，查询中。任务编号 ${id}`,
+                },
+              })
+            }
+          : undefined,
       })
       break
+    }
     case 'doudana_query_status':
       result = await runAction('query-status', {
         runId: args.runId,
@@ -282,21 +300,21 @@ async function handleToolCall(name, args = {}) {
     structuredContent = {
       runId: result.id,
       checking: result.checking,
-      status: result.status,
+      status: result.checking ? '查询中' : result.status,
       ...(result.pollError ? { pollError: result.pollError } : {}),
     }
     if (result.checking || result.resumeCommand) {
-      const tool = 'doudana_query_status'
-      const nextArgs = { runId: result.id }
-      const continueAutomatically = result.checking === true && !result.pollError && args.wait !== false
+      const continueAutomatically =
+        args.wait !== false &&
+        (result.pollError ? result.pollRetryable === true : result.checking === true)
       structuredContent.continuation = {
-        name: tool,
-        arguments: nextArgs,
+        name: 'doudana_query_status',
+        arguments: { runId: result.id },
         continueAutomatically,
       }
-      const instruction = continueAutomatically ? '请调用' : '稍后可调用'
-      const status = result.checking && !result.pollError ? '本轮仍在采集。' : ''
-      text += `\n\n${status}${instruction} \`${tool}\`，用上方任务编号继续同一轮。`
+      if (result.pollError && !result.pollRetryable) {
+        text += '\n\n恢复访问后，可用此任务编号查看本轮结果。'
+      }
     }
   }
 
@@ -342,7 +360,11 @@ rl.on('line', async (line) => {
       return
     }
     if (method === 'tools/call') {
-      const output = await handleToolCall(params?.name, params?.arguments || {})
+      const output = await handleToolCall(
+        params?.name,
+        params?.arguments || {},
+        params?._meta?.progressToken
+      )
       send({ jsonrpc: '2.0', id, result: output })
       return
     }

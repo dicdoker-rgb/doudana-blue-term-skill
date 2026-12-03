@@ -106,14 +106,17 @@ async function fixture(t, responses) {
     child.stdin.end(input)
     const [code] = await exited
     assert.equal(code, 0, errors)
-    return JSON.parse(output)
+    return output
   }
 
   async function rpc(method, params) {
     const input = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) + '\n'
-    const message = await run(serverScript, [], input)
+    const messages = (await run(serverScript, [], input)).trimEnd().split(/\r?\n/u)
+      .map((line) => JSON.parse(line))
+    const message = messages.pop()
+    assert.equal(message.id, 1)
     assert.ifError(message.error)
-    return message.result
+    return { result: message.result, notifications: messages }
   }
 
   return {
@@ -121,15 +124,25 @@ async function fixture(t, responses) {
     bodies,
     idempotencyKeys,
     async cli(...args) {
-      return run(cliScript, args)
+      return JSON.parse(await run(cliScript, args))
     },
     async list() {
-      return (await rpc('tools/list')).tools
+      return (await rpc('tools/list')).result.tools
     },
     async call(name, args) {
-      const result = await rpc('tools/call', { name, arguments: args })
+      const { result, notifications } = await rpc('tools/call', { name, arguments: args })
+      assert.deepEqual(notifications, [])
       assert.ok(!result.isError, result.content[0]?.text)
       return result
+    },
+    async callWithProgress(name, args, progressToken) {
+      const exchange = await rpc('tools/call', {
+        name,
+        arguments: args,
+        _meta: { progressToken },
+      })
+      assert.ok(!exchange.result.isError, exchange.result.content[0]?.text)
+      return exchange
     },
   }
 }
@@ -253,14 +266,11 @@ test('MCP query with wait disabled returns a resumable run ID with one POST', as
   })
   const result = await call('doudana_query', { videoId, wait: false })
   const text = result.content[0].text
-  assert.match(text, /排队中|采集中|查询中/)
-  assert.ok(text.includes('任务编号 `' + runId + '`'))
-  assert.ok(text.includes('doudana_query_status'))
-  assert.equal(text.split(runId).length, 2)
+  assert.equal(text, '已提交，查询中。\n\n任务编号 `' + runId + '`')
   assert.deepEqual(result.structuredContent, {
     runId,
     checking: true,
-    status: '排队中',
+    status: '查询中',
     continuation: {
       name: 'doudana_query_status',
       arguments: { runId },
@@ -350,6 +360,24 @@ test('MCP query waits by default across checking and returns the same run result
   assert.deepEqual(requests, [submit, poll, poll])
 })
 
+test('MCP sends one progress notification before the result when a client requests progress', async (t) => {
+  const submit = 'POST /blue-terms/queries'
+  const poll = 'GET /blue-terms/queries/' + runId + '?videoId=' + videoId
+  const query = { id: runId, videoId, ...video }
+  const { callWithProgress, requests } = await fixture(t, {
+    [submit]: { ...query, run: { ...selected, status: '排队中', result: null } },
+    [poll]: { ...query, run: selected },
+  })
+  const { notifications, result } = await callWithProgress('doudana_query', { videoId }, 0)
+  assert.deepEqual(notifications, [{
+    jsonrpc: '2.0',
+    method: 'notifications/progress',
+    params: { progressToken: 0, progress: 1, message: '已提交，查询中。任务编号 ' + runId },
+  }])
+  assert.match(result.content[0].text, /75%/)
+  assert.deepEqual(requests, [submit, poll])
+})
+
 test('MCP status can read once or wait for the same run to finish with a failure reason', async (t) => {
   const read = 'GET /blue-terms/queries/' + runId
   const poll = read + '?videoId=' + videoId
@@ -365,6 +393,7 @@ test('MCP status can read once or wait for the same run to finish with a failure
   }
 
   const pending = await call('doudana_query_status', { runId, wait: false })
+  assert.equal(pending.content[0].text, '查询中。\n\n任务编号 `' + runId + '`')
   assert.equal(pending.structuredContent.continuation.continueAutomatically, false)
   assert.deepEqual(requests, [read])
 
@@ -402,10 +431,55 @@ test('MCP offers manual continuation on the same task when status access is deni
       arguments: { runId },
       continueAutomatically: false,
     })
-    assert.match(result.content[0].text, /稍后可调用/)
-    assert.doesNotMatch(result.content[0].text, /本轮仍在采集/)
+    assert.match(result.content[0].text, /恢复访问后/)
+    assert.doesNotMatch(result.content[0].text, /doudana_query_status/)
   }
   assert.deepEqual(requests, [read, submit, poll])
+})
+
+test('MCP keeps the same task as the continuation after a temporary status error', async (t) => {
+  const read = 'GET /blue-terms/queries/' + runId
+  const temporary = { httpStatus: 503, detail: '暂时无法读取任务。' }
+  const { call, requests } = await fixture(t, { [read]: temporary })
+
+  const result = await call('doudana_query_status', { runId })
+  assert.equal(result.structuredContent.pollError, temporary.detail)
+  assert.deepEqual(result.structuredContent.continuation, {
+    name: 'doudana_query_status',
+    arguments: { runId },
+    continueAutomatically: true,
+  })
+  assert.doesNotMatch(result.content[0].text, /doudana_query_status/)
+  assert.deepEqual(requests, [read])
+})
+
+test('MCP result shows actual zero, unknown counts and comparable interaction changes', async (t) => {
+  const read = 'GET /blue-terms/queries/' + runId
+  const { call, requests } = await fixture(t, {
+    [read]: {
+      id: runId,
+      videoId,
+      ...video,
+      run: {
+        ...selected,
+        result: {
+          ...captured,
+          capturedAt: Date.parse('2026-12-03T08:05:01Z'),
+          engagement: { likes: 43, comments: 0, favorites: null, shares: 5 },
+        },
+      },
+      comparison: {
+        capturedAt: Date.parse('2026-12-02T07:45:01Z'),
+        hitRatePoints: 15,
+        engagement: { likes: 7, comments: 0, favorites: 8, shares: -2 },
+      },
+    },
+  })
+  const text = (await call('doudana_query_status', { runId })).content[0].text
+  assert.ok(text.includes('- **采集时间**：2026-12-03 16:05:01'))
+  assert.ok(text.includes('点赞 `43` **(+7)** · 💬 评论 `0` · ⭐ 收藏 `—` · ↗️ 分享 `5` **(-2)**'))
+  assert.doesNotMatch(text, /\(\+8\)|\(\+0\)/)
+  assert.deepEqual(requests, [read])
 })
 
 test('MCP query with wait enabled skips polling when the submitted run is already final', async (t) => {

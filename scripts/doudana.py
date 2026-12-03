@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
@@ -105,7 +106,7 @@ def api_request(cfg, method, path, body=None, extra_headers=None, timeout=30):
     headers = {
         "Accept": "application/json",
         "Authorization": f"Bearer {cfg['apiKey']}",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.2",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.3",
     }
     data = None
     if body is not None:
@@ -221,20 +222,37 @@ def pct_text(part, total):
     return f"{int(val)}%" if val == int(val) else f"{val:.1f}%"
 
 
-def fmt_eng_line(eng):
-    if not eng:
+def delta_text(value, unit="", *, approximate=False):
+    if not value:
+        return ""
+    signed = f"{value:+d}" if isinstance(value, int) else f"{value:+g}"
+    prefix = "约 " if approximate else ""
+    return f" **({prefix}{signed}{unit})**"
+
+
+def fmt_eng_line(eng, comparison=None):
+    if not eng and comparison is None:
         return "- **互动数据**：暂无"
-    return (
-        f"- **互动数据**：👍 点赞 `{eng.get('likes', '0')}` · "
-        f"💬 评论 `{eng.get('comments', '0')}` · "
-        f"⭐ 收藏 `{eng.get('favorites', '0')}` · "
-        f"↗️ 分享 `{eng.get('shares', '0')}`"
-    )
+    eng = eng or {}
+    changes = (comparison or {}).get("engagement") or {}
+    approximate = (comparison or {}).get("approximateEngagement") or ()
+    metrics = []
+    for field, label in (
+        ("likes", "👍 点赞"),
+        ("comments", "💬 评论"),
+        ("favorites", "⭐ 收藏"),
+        ("shares", "↗️ 分享"),
+    ):
+        value = eng.get(field, "0" if comparison is None else None)
+        if value is None or value == "":
+            metrics.append(f"{label} `—`")
+        else:
+            change = delta_text(changes.get(field), approximate=field in approximate)
+            metrics.append(f"{label} `{value}`{change}")
+    return "- **互动数据**：" + " · ".join(metrics)
 
 
-def status_text(checking, rate, fallback):
-    if checking:
-        return "⏳ 采集中"
+def status_text(rate, fallback):
     if rate is None:
         return f"⚪ {fallback or '待查'}"
     if rate >= 80:
@@ -266,14 +284,19 @@ def extract_term_ratios(dist):
     return res
 
 
-def render_single_block(index, title, author, url, target, checking, rate, fallback, engagement, term_ratios, status_override=None):
+def render_single_block(
+    index, title, author, url, target, status, engagement, term_ratios, *, captured_at=None,
+    engagement_comparison=None,
+):
     prefix = f"#{index} " if index is not None else ""
     author_part = f"@{clean_inline(author)} · " if author else ""
     link_part = f"[查看作品]({url})" if url else ""
     meta_paren = f"（{author_part}{link_part}）" if (author_part or link_part) else ""
-    status = status_override if status_override is not None else status_text(checking, rate, fallback)
     line1 = f"**{prefix}《{clean_inline(title)}》**{meta_paren} ｜ **目标词**：`{clean_inline(target or '未设')}` ｜ **状态**：{status}"
-    line2 = fmt_eng_line(engagement)
+    lines = [line1, fmt_eng_line(engagement, engagement_comparison)]
+    if captured_at is not None:
+        timestamp = datetime.fromtimestamp(captured_at / 1000, timezone(timedelta(hours=8)))
+        lines.append(f"- **采集时间**：{timestamp:%Y-%m-%d %H:%M:%S}")
     if term_ratios:
         term_lines = [
             f"- **未出蓝词** —— **{item['ratio']}**"
@@ -283,7 +306,7 @@ def render_single_block(index, title, author, url, target, checking, rate, fallb
         ]
     else:
         term_lines = ["- **出词情况**：暂无出词记录"]
-    return "\n".join([line1, line2, *term_lines])
+    return "\n".join([*lines, *term_lines])
 
 
 def build_video_refs(items):
@@ -305,14 +328,17 @@ def render_videos_md(res, details=False):
     blocks = []
     for idx, it in enumerate(items, 1):
         title, target = it.get("title"), it.get("target")
-        state = it.get("status") or ("查询中" if it.get("checking") else "待查")
+        status_value = it.get("status")
+        if it.get("checking") or is_pending_status(status_value):
+            state = "查询中"
+        else:
+            state = status_value or "待查"
         rate = it.get("hitRatePercent")
         status = state if rate is None else f"{state} {rate:g}%"
         if details:
             blocks.append(render_single_block(
-                idx, title, it.get("author"), it.get("url"), target, None, None,
-                None, it.get("engagement"), extract_term_ratios(it.get("distribution")),
-                status_override=status,
+                idx, title, it.get("author"), it.get("url"), target, status,
+                it.get("engagement"), extract_term_ratios(it.get("distribution")),
             ))
         else:
             blocks.append(f"- **#{idx}** 《{clean_inline(title)}》 · 目标词 `{clean_inline(target or '未设')}` · {status}")
@@ -323,7 +349,8 @@ def render_videos_md(res, details=False):
 
 def render_query_md(res):
     run = res.get("run") or {}
-    result = None if res.get("checking") else run.get("result")
+    result = run.get("result")
+    comparison = res.get("comparison") or {}
     rate = (
         result.get("targetHitPercent")
         if result and result.get("targetHitPercent") is not None
@@ -333,44 +360,52 @@ def render_query_md(res):
             else None
         )
     )
+    status = status_text(rate, run.get("status"))
+    if rate is not None:
+        status += delta_text(comparison.get("hitRatePoints"), " 个百分点")
     block = render_single_block(
         None,
         res.get("title"),
         res.get("author"),
         res.get("url"),
         run.get("target"),
-        res.get("checking"),
-        rate,
-        run.get("status"),
+        status,
         result.get("engagement") if result else None,
         extract_term_ratios(result),
+        captured_at=result.get("capturedAt") if result else None,
+        engagement_comparison=comparison,
     )
     failure_reason = run.get("failureReason")
     if failure_reason:
-        block += f"\n\n{clean_inline(failure_reason)}"
+        block += f"\n- **失败原因**：{clean_inline(failure_reason)}"
     return f"### 🎯 抖音评论区置顶蓝词 · 核验播报\n\n{block}"
 
 
 
+def is_pending_status(status):
+    return status in ("排队中", "采集中", "查询中", "queued", "pending", "checking", "running")
+
+
 def query_is_pending(query):
-    return (query.get("run") or {}).get("status") in ("排队中", "查询中", "queued", "pending", "checking", "running")
+    return is_pending_status((query.get("run") or {}).get("status"))
 
 
-def format_query_result(query, full_json, run_id, poll_error=None):
+def format_query_result(query, full_json, run_id, poll_error=None, *, submitted=False):
     if query is None:
         checking = None
+        status = None
         summary = "暂时无法读取本轮蓝词查询状态。"
-        output = {"id": run_id, "videoId": None, "status": None}
+        output = {"id": run_id, "videoId": None}
     else:
         checking = query_is_pending(query)
-        summary = render_query_md({**query, "checking": checking})
-        output = query if full_json else {
-            "id": query["id"],
-            "videoId": query["videoId"],
-            "status": (query.get("run") or {}).get("status"),
-        }
+        status = "查询中" if checking else (query.get("run") or {}).get("status")
+        if checking:
+            summary = "已提交，查询中。" if submitted else "查询中。"
+        else:
+            summary = render_query_md(query)
+        output = query if full_json else {"id": query["id"], "videoId": query["videoId"]}
 
-    result = {"summaryMarkdown": summary, **output, "checking": checking}
+    result = {"summaryMarkdown": summary, **output, "status": status, "checking": checking}
     if poll_error:
         result["pollError"] = poll_error
     if checking or poll_error:
@@ -618,7 +653,7 @@ def main():
 
         run_id = submitted["id"]
         latest, poll_error = follow_query(cfg, run_id, submitted, wait_seconds)
-        result = format_query_result(latest, full_json, run_id, poll_error)
+        result = format_query_result(latest, full_json, run_id, poll_error, submitted=True)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
 
