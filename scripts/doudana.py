@@ -90,8 +90,12 @@ def api_request(cfg, method, path, body=None, extra_headers=None):
         raise RuntimeError(detail) from None
 
 
-def clean_cell(text, max_len=24):
-    s = re.sub(r"\s+", " ", str(text if text is not None else "—").replace("|", "｜")).strip()
+def escape_cell(text):
+    return re.sub(r"\s+", " ", str(text if text is not None else "—").replace("|", "｜").replace("`", "'")).strip()
+
+
+def clean_cell(text, max_len=28):
+    s = escape_cell(text)
     return (s[: max_len - 1] + "…") if len(s) > max_len else s
 
 
@@ -136,7 +140,7 @@ def render_videos_md(res):
         "### 📊 抖达那蓝词监控巡检总览",
         header,
         "",
-        "| # | 状态 | 视频标题 / 作者 | 目标蓝词 | 20次真机命中率 | 实际评论区置顶出词 | 互动数据 (赞/评/藏/转) |",
+        "| # | 状态 | 视频标题 / 作者 | 目标蓝词 | 20次真机命中率 | 实际评论区置顶出词（完整全量） | 互动数据 (赞/评/藏/转) |",
         "| :-: | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
     for idx, it in enumerate(items, 1):
@@ -147,18 +151,65 @@ def render_videos_md(res):
             else "—"
         )
         terms = dist.get("terms") if dist else None
-        if terms:
-            actual = "、".join(f"{clean_cell(t['word'], 12)}({t['count']})" for t in terms[:2])
-            if dist.get("absentCount", 0) > 0:
-                actual += f"、未出词({dist['absentCount']})"
-        elif dist and dist.get("absentCount", 0) > 0:
-            actual = f"未出蓝词({dist['absentCount']})"
-        else:
-            actual = "—"
-        title_cell = f"**{clean_cell(it.get('title'), 20)}**<br>@{clean_cell(it.get('author'), 12)} · [查看作品]({it.get('url')})"
+        term_lines = [f"`{escape_cell(t['word'])}` ({t['count']})" for t in (terms or [])]
+        if dist and dist.get("absentCount", 0) > 0:
+            term_lines.append(f"未出蓝词 ({dist['absentCount']})")
+        actual = "<br>".join(term_lines) if term_lines else "—"
+        title_cell = f"**{clean_cell(it.get('title'), 26)}**<br>@{escape_cell(it.get('author'))} · [查看作品]({it.get('url')})"
         lines.append(
-            f"| {idx} | {status_badge(it)} | {title_cell} | `{clean_cell(it.get('target') or '未设', 16)}` | {rate_str} | {actual} | {fmt_eng(it.get('engagement'))} |"
+            f"| {idx} | {status_badge(it)} | {title_cell} | `{escape_cell(it.get('target') or '未设')}` | {rate_str} | {actual} | {fmt_eng(it.get('engagement'))} |"
         )
+    return "\n".join(lines)
+
+
+def render_query_md(res):
+    run = res.get("run") or {}
+    result = run.get("result")
+    rate = (
+        round((result["correctCount"] / result["sampleCount"]) * 1000) / 10
+        if result and result.get("sampleCount", 0) > 0
+        else None
+    )
+    if res.get("checking"):
+        badge = "⏳ 采集中"
+    elif rate is None:
+        badge = f"⚪ {run.get('status') or '等待结果'}"
+    elif rate >= 80:
+        badge = "🟢 稳定命中"
+    elif rate > 0:
+        badge = "🟡 波动命中"
+    else:
+        badge = "🔴 未命中/掉词"
+
+    author_str = f"（@{escape_cell(res.get('author'))}）" if res.get("author") else ""
+    lines = [
+        "### 🎯 抖音评论区置顶蓝词 · 真机核验报告",
+        "",
+        f"- **作品标题**：{escape_cell(res.get('title'))}{author_str}",
+        f"- **作品链接**：{res.get('url')}",
+        f"- **目标蓝词**：`{escape_cell(run.get('target') or '—')}`",
+    ]
+    if result:
+        lines.append(
+            f"- **核验结果**：{badge} · `{progress_bar(rate)}` **{rate}%**（有效采样 {result['sampleCount']} 次，命中 {result['correctCount']} 次，未出词 {result['absentCount']} 次）"
+        )
+        if result.get("engagement"):
+            lines.append(f"- **实时互动**：{fmt_eng(result['engagement'])}")
+        terms = result.get("terms") or []
+        if terms or result.get("absentCount", 0) > 0:
+            lines.extend([
+                "",
+                "| 排名 | 评论区顶部「大家都在搜」实际出词（完整全文） | 命中设备数 | 展现占比 |",
+                "| :-: | :--- | :-: | :-: |",
+            ])
+            for i, t in enumerate(terms, 1):
+                pct = round((t["count"] / result["sampleCount"]) * 100)
+                lines.append(f"| {i} | **{escape_cell(t['word'])}** | {t['count']} / {result['sampleCount']} | {pct}% |")
+            if result.get("absentCount", 0) > 0:
+                apct = round((result["absentCount"] / result["sampleCount"]) * 100)
+                lines.append(f"| — | 未出蓝词 | {result['absentCount']} / {result['sampleCount']} | {apct}% |")
+    else:
+        lines.append(f"- **核验状态**：{badge}")
     return "\n".join(lines)
 
 
@@ -252,7 +303,7 @@ def main():
         req_id = str(flags.get("idempotency-key") or uuid.uuid4())
         submitted = api_request(cfg, "POST", "blue-terms/queries", body, {"Idempotency-Key": req_id})
         if not flags.get("wait"):
-            print(json.dumps(submitted, ensure_ascii=False, indent=2))
+            print(json.dumps({"summaryMarkdown": render_query_md({**submitted, "checking": True}), **submitted}, ensure_ascii=False, indent=2))
             return
         deadline = time.time() + float(flags.get("timeout-ms", 120000)) / 1000.0
         latest = submitted
@@ -261,7 +312,7 @@ def main():
             latest = api_request(cfg, "GET", f"blue-terms/queries/{urllib.parse.quote(submitted['id'])}?videoId={urllib.parse.quote(submitted['videoId'])}")
             if not latest.get("checking"):
                 break
-        print(json.dumps(latest, ensure_ascii=False, indent=2))
+        print(json.dumps({"summaryMarkdown": render_query_md(latest), **latest}, ensure_ascii=False, indent=2))
         return
 
     if cmd == "schedule":

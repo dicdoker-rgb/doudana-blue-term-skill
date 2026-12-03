@@ -86,8 +86,12 @@ async function apiRequest(cfg, method, path, body, extraHeaders = {}) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-function cleanCell(text, maxLen = 24) {
-  const normalized = String(text ?? '—').replace(/\|/g, '｜').replace(/\s+/g, ' ').trim()
+function escapeCell(text) {
+  return String(text ?? '—').replace(/\|/g, '｜').replace(/`/g, "'").replace(/\s+/g, ' ').trim()
+}
+
+function cleanCell(text, maxLen = 28) {
+  const normalized = escapeCell(text)
   return normalized.length > maxLen ? normalized.slice(0, maxLen - 1) + '…' : normalized
 }
 
@@ -128,7 +132,7 @@ function renderVideosMarkdown(res) {
     `> **当前页视频**：共 **${items.length}** 条（总计 ${res.total ?? items.length} 条） ｜ 🟢 **稳定命中**：${stable} 条 ｜ 🟡 **波动预警**：${warning} 条 ｜ 🔴 **掉词未出**：${dropped} 条` +
       (pending ? ` ｜ ⏳ **待采/采集中**：${pending} 条` : ''),
     '',
-    '| # | 状态 | 视频标题 / 作者 | 目标蓝词 | 20次真机命中率 | 实际评论区置顶出词 | 互动数据 (赞/评/藏/转) |',
+    '| # | 状态 | 视频标题 / 作者 | 目标蓝词 | 20次真机命中率 | 实际评论区置顶出词（完整全量） | 互动数据 (赞/评/藏/转) |',
     '| :-: | :--- | :--- | :--- | :--- | :--- | :--- |',
   ]
   items.forEach((it, idx) => {
@@ -137,18 +141,17 @@ function renderVideosMarkdown(res) {
       dist && dist.sampleCount > 0
         ? `\`${progressBar(it.hitRatePercent)}\` **${it.hitRatePercent}%** (${dist.correctCount}/${dist.sampleCount})`
         : '—'
-    const actualTerms =
+    const termLines =
       dist && Array.isArray(dist.terms) && dist.terms.length
-        ? dist.terms
-            .slice(0, 2)
-            .map((t) => `${cleanCell(t.word, 12)}(${t.count})`)
-            .join('、') + (dist.absentCount > 0 ? `、未出词(${dist.absentCount})` : '')
-        : dist && dist.absentCount > 0
-          ? `未出蓝词(${dist.absentCount})`
-          : '—'
-    const titleCell = `**${cleanCell(it.title, 20)}**<br>@${cleanCell(it.author, 12)} · [查看作品](${it.url})`
+        ? dist.terms.map((t) => `\`${escapeCell(t.word)}\` (${t.count})`)
+        : []
+    if (dist && dist.absentCount > 0) {
+      termLines.push(`未出蓝词 (${dist.absentCount})`)
+    }
+    const actualTerms = termLines.length ? termLines.join('<br>') : '—'
+    const titleCell = `**${cleanCell(it.title, 26)}**<br>@${escapeCell(it.author)} · [查看作品](${it.url})`
     lines.push(
-      `| ${idx + 1} | ${statusBadge(it)} | ${titleCell} | \`${cleanCell(it.target || '未设', 16)}\` | ${rateStr} | ${actualTerms} | ${formatEngagement(it.engagement)} |`
+      `| ${idx + 1} | ${statusBadge(it)} | ${titleCell} | \`${escapeCell(it.target || '未设')}\` | ${rateStr} | ${actualTerms} | ${formatEngagement(it.engagement)} |`
     )
   })
   return lines.join('\n')
@@ -190,8 +193,12 @@ function renderQueryMarkdown(res) {
     )
     result.terms.forEach((t, i) => {
       const pct = Math.round((t.count / result.sampleCount) * 100)
-      lines.push(`| ${i + 1} | **${cleanCell(t.word, 24)}** | ${t.count} / ${result.sampleCount} | ${pct}% |`)
+      lines.push(`| ${i + 1} | **${escapeCell(t.word)}** | ${t.count} / ${result.sampleCount} | ${pct}% |`)
     })
+    if (result.absentCount > 0) {
+      const absentPct = Math.round((result.absentCount / result.sampleCount) * 100)
+      lines.push(`| — | 未出蓝词 | ${result.absentCount} / ${result.sampleCount} | ${absentPct}% |`)
+    }
   }
   return lines.join('\n')
 }
