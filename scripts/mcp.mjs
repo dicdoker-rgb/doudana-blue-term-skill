@@ -42,7 +42,7 @@ const TOOLS = [
   },
   {
     name: 'doudana_query',
-    description: '对抖音视频或分享口令发起真机蓝词核验（20 次独立核验逻辑在云端完成，仅输出占比）。可传入 url+word 或关注列表序号 #1/#2。',
+    description: '对抖音视频或分享口令发起云端真机蓝词核验，返回全部置顶词占比。可传入 url+word 或关注列表序号 #1/#2。',
     inputSchema: {
       type: 'object',
       properties: {
