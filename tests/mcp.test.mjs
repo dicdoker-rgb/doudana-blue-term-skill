@@ -68,8 +68,9 @@ async function fixture(t, responses) {
     for await (const chunk of request) body += chunk
     requests.push(route)
     if (body) bodies.push({ route, body: JSON.parse(body) })
-    const payload = responses[route]
-    response.writeHead(payload ? 200 : 404, { 'content-type': 'application/json' })
+    const reply = responses[route]
+    const payload = Array.isArray(reply) ? reply.shift() : reply
+    response.writeHead(payload?.httpStatus ?? (payload ? 200 : 404), { 'content-type': 'application/json' })
     response.end(JSON.stringify(payload ?? { detail: 'Unexpected test request' }))
   })
   server.listen(0, '127.0.0.1')
@@ -88,7 +89,7 @@ async function fixture(t, responses) {
           DOUDANA_API_KEY: 'ddn_live_fixture',
         },
         stdio: ['pipe', 'pipe', 'pipe'],
-        timeout: 8000,
+        timeout: 12000,
         windowsHide: true,
       },
     )
@@ -226,7 +227,7 @@ test('MCP schedule only combines primary targets from one brand and toggles an e
   assert.deepEqual(bodies, [{ route: toggle, body: { enabled: false } }])
 })
 
-test('MCP query immediately returns a resumable run ID with one POST', async (t) => {
+test('MCP query with wait disabled returns a resumable run ID with one POST', async (t) => {
   const route = 'POST /blue-terms/queries'
   const { call, requests } = await fixture(t, {
     [route]: {
@@ -236,10 +237,106 @@ test('MCP query immediately returns a resumable run ID with one POST', async (t)
       run: { ...selected, status: '排队中', result: null },
     },
   })
-  const result = await call('doudana_query', { videoId })
-  assert.ok(JSON.stringify(result).includes(runId))
-  assert.match(result.content[0].text, /排队中|采集中|查询中/)
+  const result = await call('doudana_query', { videoId, wait: false })
+  const text = result.content[0].text
+  assert.match(text, /排队中|采集中|查询中/)
+  assert.ok(text.includes('任务编号 `' + runId + '`'))
+  assert.ok(text.includes('doudana_query_status'))
+  assert.ok(text.includes(JSON.stringify({ runId })))
+  assert.deepEqual(result.structuredContent, {
+    runId,
+    checking: true,
+    status: '排队中',
+    continuation: {
+      name: 'doudana_query_status',
+      arguments: { runId },
+      continueAutomatically: false,
+    },
+  })
   assert.deepEqual(requests, [route])
+})
+
+test('MCP query waits by default across checking and returns the same run result', async (t) => {
+  const submit = 'POST /blue-terms/queries'
+  const poll = 'GET /blue-terms/queries/' + runId + '?videoId=' + videoId
+  const query = { id: runId, videoId, ...video }
+  const { call, requests } = await fixture(t, {
+    [submit]: { ...query, run: { ...selected, status: '排队中', result: null } },
+    [poll]: [
+      { ...query, run: { ...selected, status: '查询中', result: null } },
+      { ...query, run: selected },
+    ],
+  })
+  const result = await call('doudana_query', { videoId })
+  const text = result.content[0].text
+  assert.match(text, /75%/)
+  assert.ok(text.includes(captured.terms[1].word))
+  assert.ok(text.includes('任务编号 `' + runId + '`'))
+  assert.doesNotMatch(text, /继续同一轮/)
+  assert.deepEqual(result.structuredContent, {
+    runId,
+    checking: false,
+    status: '命中',
+  })
+  assert.deepEqual(requests, [submit, poll, poll])
+})
+
+test('MCP status can read once or wait for the same run to finish with a failure reason', async (t) => {
+  const read = 'GET /blue-terms/queries/' + runId
+  const poll = read + '?videoId=' + videoId
+  const reason = '采集超时，请稍后重查。'
+  const query = { id: runId, videoId, ...video }
+  const { call, list, requests } = await fixture(t, {
+    [read]: { ...query, run: { ...selected, status: '查询中', result: null } },
+    [poll]: { ...query, run: { ...selected, status: '查询失败', failureReason: reason, result: null } },
+  })
+  const tools = await list()
+  for (const name of ['doudana_query', 'doudana_query_status']) {
+    assert.equal(tools.find((tool) => tool.name === name).inputSchema.properties.wait.default, true)
+  }
+
+  const pending = await call('doudana_query_status', { runId, wait: false })
+  assert.equal(pending.structuredContent.continuation.continueAutomatically, false)
+  assert.deepEqual(requests, [read])
+
+  const failed = await call('doudana_query_status', { runId })
+  const text = failed.content[0].text
+  assert.ok(text.includes(reason))
+  assert.ok(text.includes('任务编号 `' + runId + '`'))
+  assert.doesNotMatch(text, /继续同一轮/)
+  assert.deepEqual(failed.structuredContent, {
+    runId,
+    checking: false,
+    status: '查询失败',
+  })
+  assert.deepEqual(requests, [read, read, poll])
+})
+
+test('MCP offers manual continuation on the same task when status access is denied', async (t) => {
+  const submit = 'POST /blue-terms/queries'
+  const read = 'GET /blue-terms/queries/' + runId
+  const poll = read + '?videoId=' + videoId
+  const denial = { httpStatus: 403, detail: '当前密钥没有读取权限。' }
+  const { call, requests } = await fixture(t, {
+    [submit]: { id: runId, videoId, ...video, run: { ...selected, status: '排队中', result: null } },
+    [read]: denial,
+    [poll]: denial,
+  })
+  const first = await call('doudana_query_status', { runId })
+  assert.equal(first.structuredContent.checking, null)
+  const submitted = await call('doudana_query', { videoId })
+  assert.equal(submitted.structuredContent.checking, true)
+  for (const result of [first, submitted]) {
+    assert.equal(result.structuredContent.pollError, denial.detail)
+    assert.deepEqual(result.structuredContent.continuation, {
+      name: 'doudana_query_status',
+      arguments: { runId },
+      continueAutomatically: false,
+    })
+    assert.match(result.content[0].text, /稍后可调用/)
+    assert.doesNotMatch(result.content[0].text, /本轮仍在采集/)
+  }
+  assert.deepEqual(requests, [read, submit, poll])
 })
 
 test('MCP query with wait enabled skips polling when the submitted run is already final', async (t) => {

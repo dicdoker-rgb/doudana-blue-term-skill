@@ -6,6 +6,8 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const DEFAULT_BASE_URL = 'https://doudana.com/api/v1'
+const queryWaitMs = 45_000
+const queryPollMs = 3_000
 const CONFIG_DIR = join(homedir(), '.doudana')
 const CONFIG_FILE = join(CONFIG_DIR, 'config.json')
 const REFS_FILE = join(CONFIG_DIR, 'refs.json')
@@ -117,7 +119,7 @@ export async function apiRequest(cfg, method, path, body, extraHeaders = {}, sig
   signal?.throwIfAborted()
   if (!response.ok) {
     const detail = payload?.detail || `HTTP ${response.status}`
-    throw new Error(detail)
+    throw Object.assign(new Error(detail), { status: response.status })
   }
   return payload
 }
@@ -304,7 +306,7 @@ export function buildVideoRefs(items) {
 
 export function renderQueryMarkdown(res) {
   const run = res.run
-  const result = run?.result
+  const result = res.checking ? null : run?.result
   const rate =
     result?.targetHitPercent != null
       ? result.targetHitPercent
@@ -323,23 +325,30 @@ export function renderQueryMarkdown(res) {
     engagement: result?.engagement,
     termRatios: extractTermRatios(result),
   })
-  return `### 🎯 抖音评论区置顶蓝词 · 核验播报\n\n${block}`
+  const reason = run?.failureReason ? `\n- **失败原因**：${cleanInline(run.failureReason)}` : ''
+  return `### 🎯 抖音评论区置顶蓝词 · 核验播报\n\n${block}${reason}`
 }
 
 function queryIsPending(query) {
-  return ['排队中', '查询中', 'pending', 'checking', 'running'].includes(query.run?.status)
+  return ['排队中', '查询中', 'queued', 'pending', 'checking', 'running'].includes(query.run?.status)
 }
 
-function formatQueryResult(query, fullJson) {
+function formatQueryResult(query, fullJson, pollError) {
   const checking = queryIsPending(query)
-  const summaryMarkdown = renderQueryMarkdown({ ...query, checking })
-  if (fullJson) return { summaryMarkdown, ...query, checking }
+  const followup = {
+    ...(checking ? { resumeCommand: 'query-status --run-id ' + query.id } : {}),
+    ...(pollError ? { pollError } : {}),
+  }
+  const summary = renderQueryMarkdown({ ...query, checking })
+  const summaryMarkdown = pollError ? summary + '\n\n读取进度失败：' + cleanInline(pollError) : summary
+  if (fullJson) return { summaryMarkdown, ...query, checking, ...followup }
   return {
     summaryMarkdown,
     id: query.id,
     videoId: query.videoId,
     checking,
     status: query.run?.status ?? null,
+    ...followup,
   }
 }
 
@@ -350,6 +359,35 @@ function getQueryStatus(cfg, runId, videoId, signal = AbortSignal.timeout(30_000
   const suffix = videoId ? `?videoId=${encodeURIComponent(videoId)}` : ''
   const path = `blue-terms/queries/${encodeURIComponent(runId.trim())}${suffix}`
   return apiRequest(cfg, 'GET', path, undefined, {}, signal)
+}
+
+function readQueryWaitMs(value) {
+  const duration = Number(value ?? queryWaitMs)
+  if (!Number.isSafeInteger(duration) || duration < 1) {
+    throw new Error('等待时长必须是大于 0 的整数毫秒。')
+  }
+  return duration
+}
+
+async function waitForQuery(cfg, initial, deadline, fullJson) {
+  let latest = initial
+  let pollError
+  while (queryIsPending(latest) && performance.now() + queryPollMs < deadline) {
+    await sleep(queryPollMs)
+    const remaining = Math.floor(deadline - performance.now())
+    if (remaining <= 0) break
+    const signal = AbortSignal.timeout(Math.min(remaining, 30_000))
+    try {
+      latest = await getQueryStatus(cfg, initial.id, initial.videoId, signal)
+      pollError = undefined
+    } catch (error) {
+      if (signal.aborted && remaining <= 30_000) break
+      pollError = error instanceof Error ? error.message : String(error)
+      const retryable = signal.aborted || error instanceof TypeError || error?.status === 429 || error?.status >= 500
+      if (!retryable) break
+    }
+  }
+  return formatQueryResult(latest, fullJson, pollError)
 }
 
 export function renderAccountWelcomeMarkdown(account, isFirstSetup = false) {
@@ -512,10 +550,31 @@ export async function runAction(command, params = {}) {
   }
 
   if (command === 'query-status') {
-    return formatQueryResult(await getQueryStatus(cfg, params.runId), fullJson)
+    const runId = typeof params.runId === 'string' ? params.runId.trim() : ''
+    if (!runId) throw new Error('请通过 --run-id 提供蓝词查询任务 ID。')
+    const timeout = params.wait === false ? 30_000 : readQueryWaitMs(params.timeoutMs)
+    const deadline = performance.now() + timeout
+    let snapshot
+    try {
+      snapshot = await getQueryStatus(cfg, runId, undefined, AbortSignal.timeout(Math.min(timeout, 30_000)))
+    } catch (error) {
+      const pollError = error instanceof Error ? error.message : String(error)
+      return {
+        summaryMarkdown: '未能读取任务状态：' + cleanInline(pollError),
+        id: runId,
+        checking: null,
+        status: null,
+        resumeCommand: 'query-status --run-id ' + runId,
+        pollError,
+      }
+    }
+    return params.wait === false
+      ? formatQueryResult(snapshot, fullJson)
+      : waitForQuery(cfg, snapshot, deadline, fullJson)
   }
 
   if (command === 'query') {
+    const timeout = params.wait === false ? 0 : readQueryWaitMs(params.timeoutMs)
     const body = await targetWordFields(cfg, params)
     if (params.url) body.url = String(params.url)
     if (params.videoId) body.videoId = resolveVideoRef(params.videoId)
@@ -525,23 +584,9 @@ export async function runAction(command, params = {}) {
       'Idempotency-Key': requestId,
     })
 
-    let latest = submitted
-    if (params.wait) {
-      const deadline = performance.now() + Number(params.timeoutMs ?? 120_000)
-      while (queryIsPending(latest) && performance.now() + 3_000 < deadline) {
-        await sleep(3_000)
-        const remainingMs = Math.floor(deadline - performance.now())
-        if (remainingMs <= 0) break
-        const signal = AbortSignal.timeout(Math.min(remainingMs, 30_000))
-        try {
-          latest = await getQueryStatus(cfg, submitted.id, submitted.videoId, signal)
-        } catch (error) {
-          if (remainingMs <= 30_000 && signal.aborted) break
-          throw error
-        }
-      }
-    }
-    return formatQueryResult(latest, fullJson)
+    return timeout === 0
+      ? formatQueryResult(submitted, fullJson)
+      : waitForQuery(cfg, submitted, performance.now() + timeout, fullJson)
   }
 
   if (command === 'schedule') {
@@ -630,8 +675,8 @@ async function cliMain() {
             'add-word --word <主词> [--brand <品牌>] [--alternative <备选词>]...',
             'videos [--page 1] [--status matched|unmatched|checking|failed] [--q <词>] [--details] [--json]',
             'video --video-id <#1|uuid>',
-            'query [--url <口令或链接>] [--video-id <#1|uuid>] [--word <词>]... [--brand <品牌>] [--wait]',
-            'query-status --run-id <任务 ID>',
+            'query [--url <口令或链接>] [--video-id <#1|uuid>] [--word <词>]... [--brand <品牌>] [--no-wait]',
+            'query-status --run-id <任务 ID> [--no-wait]',
             'schedule [--url <链接>] [--video-id <#1|uuid>] --word <词>... [--brand <品牌>] [--interval 60]',
             'schedule-toggle --id <scheduleId> --enabled <true|false>',
             'real-search-quote --video-id <#1|uuid> [--quantity 20]',
@@ -661,7 +706,7 @@ async function cliMain() {
     alternatives: flags.alternative,
     brand: flags.brand,
     brandId: flags['brand-id'],
-    wait: Boolean(flags.wait),
+    wait: !flags['no-wait'] && flags.wait !== 'false',
     timeoutMs: flags['timeout-ms'],
     runId: flags['run-id'],
     intervalMinutes: flags.interval,

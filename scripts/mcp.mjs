@@ -4,7 +4,7 @@ import { renderQueryMarkdown, runAction } from './doudana.mjs'
 
 const SERVER_INFO = {
   name: 'doudana-blue-term',
-  version: '1.2.0',
+  version: '1.1.1',
 }
 
 const BRAND_FIELDS = {
@@ -17,6 +17,12 @@ const TARGET_WORDS = {
   items: { type: 'string' },
   minItems: 1,
   description: '同一品牌下已添加的主目标词列表，与 word 二选一',
+}
+
+const QUERY_WAIT = {
+  type: 'boolean',
+  default: true,
+  description: '默认等待本轮结果。用户只要任务编号或当前进度时传 false。',
 }
 
 const TOOLS = [
@@ -93,7 +99,7 @@ const TOOLS = [
   },
   {
     name: 'doudana_query',
-    description: '提交新的真机蓝词核验，立即返回任务编号。用 doudana_query_status 查看进度和结果。首次查询可传视频链接和一个目标词或同一品牌下的多个已保存目标词。',
+    description: '提交新的真机蓝词核验并默认等待结果。若仍在采集，用 doudana_query_status 和当前任务编号继续。首次查询可传视频链接和一个目标词或同一品牌下的多个已保存目标词。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -102,17 +108,18 @@ const TOOLS = [
         word: { type: 'string', description: '单个目标蓝词，与 words 二选一。已有监控视频按原目标复查时可省略' },
         words: TARGET_WORDS,
         ...BRAND_FIELDS,
-        wait: { type: 'boolean', description: '用户明确要求等结果时传 true，默认 false' },
+        wait: QUERY_WAIT,
       },
     },
   },
   {
     name: 'doudana_query_status',
-    description: '用任务编号查看已提交的蓝词核验进度或完整出词。只查询状态。',
+    description: '用任务编号继续等待同一轮蓝词核验，完成后返回完整出词。需要立刻查看进度时传 wait=false。',
     inputSchema: {
       type: 'object',
       properties: {
         runId: { type: 'string', description: 'doudana_query 返回的核验任务编号' },
+        wait: QUERY_WAIT,
       },
       required: ['runId'],
     },
@@ -220,11 +227,14 @@ async function handleToolCall(name, args = {}) {
         words: args.words,
         brand: args.brand,
         brandId: args.brandId,
-        wait: args.wait === true,
+        wait: args.wait,
       })
       break
     case 'doudana_query_status':
-      result = await runAction('query-status', { runId: args.runId })
+      result = await runAction('query-status', {
+        runId: args.runId,
+        wait: args.wait,
+      })
       break
     case 'doudana_schedule':
       if (args.scheduleId) {
@@ -266,12 +276,34 @@ async function handleToolCall(name, args = {}) {
       ? `${result.summaryMarkdown}\n\n<!-- refs: ${JSON.stringify(result.refs)} -->`
       : result.summaryMarkdown
     : JSON.stringify(result, null, 2)
+  let structuredContent
   if (name === 'doudana_query' || name === 'doudana_query_status') {
     text += `\n\n任务编号 \`${result.id}\``
+    structuredContent = {
+      runId: result.id,
+      checking: result.checking,
+      status: result.status,
+      ...(result.pollError ? { pollError: result.pollError } : {}),
+    }
+    if (result.checking || result.resumeCommand) {
+      const tool = 'doudana_query_status'
+      const nextArgs = { runId: result.id }
+      const continueAutomatically = result.checking === true && !result.pollError && args.wait !== false
+      structuredContent.continuation = {
+        name: tool,
+        arguments: nextArgs,
+        continueAutomatically,
+      }
+      const instruction = continueAutomatically ? '请调用' : '稍后可调用'
+      const status = result.checking && !result.pollError ? '本轮仍在采集。' : ''
+      text += `\n\n${status}${instruction} \`${tool}\`，传入 \`${JSON.stringify(nextArgs)}\` 继续同一轮。`
+    }
+    text += `\n\n<!-- query: ${JSON.stringify(structuredContent)} -->`
   }
 
   return {
     content: [{ type: 'text', text }],
+    ...(structuredContent ? { structuredContent } : {}),
   }
 }
 

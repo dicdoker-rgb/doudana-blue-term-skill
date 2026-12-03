@@ -49,7 +49,7 @@ curl -fsSL https://doudana.com/downloads/install.sh | bash
 ### 查询和巡检
 
 - `doudana_videos` 查看关注列表。用 `doudana_video` 查看一条的详细结果，或传 `details: true` 展开本页。CLI 对应 `videos --details`。
-- `doudana_query` 提交真机核验并返回任务编号。用 `doudana_query_status` 或 CLI 的 `query-status --run-id <任务编号>` 查看进度。需要等待结果时，可传 `wait: true` 或使用 `query --wait`。
+- `doudana_query` 提交真机核验，默认等待约 45 秒。仍在排队或采集时，用 `doudana_query_status` 或 CLI 的 `query-status --run-id <任务编号>` 续查同一个任务。只想提交或查看当时的进度时，传 `wait: false` 或使用 CLI 的 `--no-wait`。
 - `doudana_words` 分页查看账号的主词、备选词和品牌。`doudana_add_word` 保存一个新主词，可同时填写多个备选词。账号有多个品牌时可以指定品牌。
 - 查同一条视频的多个词时，把已保存的同品牌主词传给 `doudana_query` 的 `words` 数组。定时监控使用相同选词规则。每个主词下的备选词自动计入命中。
 

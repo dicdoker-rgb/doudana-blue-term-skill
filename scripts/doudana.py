@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -91,6 +92,12 @@ def resolve_video_ref(raw):
     return val
 
 
+class ApiResponseError(RuntimeError):
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
+
+
 def api_request(cfg, method, path, body=None, extra_headers=None, timeout=30):
     if not cfg["apiKey"]:
         raise RuntimeError("尚未配置 API Key。请前往 https://doudana.com/ai-assistant 生成密钥，并运行 setup --key ddn_live_xxx")
@@ -116,7 +123,7 @@ def api_request(cfg, method, path, body=None, extra_headers=None, timeout=30):
             detail = json.loads(raw).get("detail") or f"HTTP {exc.code}"
         except Exception:
             detail = f"HTTP {exc.code}: {raw[:200]}"
-        raise RuntimeError(detail) from None
+        raise ApiResponseError(detail, exc.code) from None
 
 
 def clean_inline(text):
@@ -316,7 +323,7 @@ def render_videos_md(res, details=False):
 
 def render_query_md(res):
     run = res.get("run") or {}
-    result = run.get("result")
+    result = None if res.get("checking") else run.get("result")
     rate = (
         result.get("targetHitPercent")
         if result and result.get("targetHitPercent") is not None
@@ -338,26 +345,39 @@ def render_query_md(res):
         result.get("engagement") if result else None,
         extract_term_ratios(result),
     )
+    failure_reason = run.get("failureReason")
+    if failure_reason:
+        block += f"\n\n{clean_inline(failure_reason)}"
     return f"### 🎯 抖音评论区置顶蓝词 · 核验播报\n\n{block}"
 
 
 
 def query_is_pending(query):
-    return (query.get("run") or {}).get("status") in ("排队中", "查询中", "pending", "checking", "running")
+    return (query.get("run") or {}).get("status") in ("排队中", "查询中", "queued", "pending", "checking", "running")
 
 
-def format_query_result(query, full_json):
-    checking = query_is_pending(query)
-    summary = render_query_md({**query, "checking": checking})
-    if full_json:
-        return {"summaryMarkdown": summary, **query, "checking": checking}
-    return {
-        "summaryMarkdown": summary,
-        "id": query.get("id"),
-        "videoId": query.get("videoId"),
-        "checking": checking,
-        "status": (query.get("run") or {}).get("status"),
-    }
+def format_query_result(query, full_json, run_id, poll_error=None):
+    if query is None:
+        checking = None
+        summary = "暂时无法读取本轮蓝词查询状态。"
+        output = {"id": run_id, "videoId": None, "status": None}
+    else:
+        checking = query_is_pending(query)
+        summary = render_query_md({**query, "checking": checking})
+        output = query if full_json else {
+            "id": query["id"],
+            "videoId": query["videoId"],
+            "status": (query.get("run") or {}).get("status"),
+        }
+
+    result = {"summaryMarkdown": summary, **output, "checking": checking}
+    if poll_error:
+        result["pollError"] = poll_error
+    if checking or poll_error:
+        resume_command = f"query-status --run-id {run_id}"
+        result["resumeCommand"] = resume_command
+        result["summaryMarkdown"] += f"\n\n继续查询可运行 `{resume_command}`。"
+    return result
 
 
 def get_query_status(cfg, run_id, video_id=None, timeout=30):
@@ -365,6 +385,48 @@ def get_query_status(cfg, run_id, video_id=None, timeout=30):
         raise RuntimeError("请通过 --run-id 提供蓝词查询任务 ID。")
     suffix = "?" + urllib.parse.urlencode({"videoId": video_id}) if video_id else ""
     return api_request(cfg, "GET", f"blue-terms/queries/{urllib.parse.quote(run_id.strip(), safe='')}{suffix}", timeout=timeout)
+
+
+def query_wait_seconds(flags):
+    if flags.get("no-wait") or str(flags.get("wait", True)).strip().lower() == "false":
+        return None
+    timeout = flags.get("timeout-ms", 45_000)
+    if isinstance(timeout, bool):
+        raise RuntimeError("请为 --timeout-ms 提供毫秒数。")
+    try:
+        seconds = float(timeout) / 1000
+    except ValueError:
+        raise RuntimeError("请为 --timeout-ms 提供毫秒数。") from None
+    if not math.isfinite(seconds) or seconds < 0:
+        raise RuntimeError("请为 --timeout-ms 提供非负毫秒数。")
+    return seconds or None
+
+
+def follow_query(cfg, run_id, latest, wait_seconds):
+    deadline = time.monotonic() + (wait_seconds if wait_seconds is not None else 30)
+    delay = 0 if latest is None else 3
+    poll_error = None
+    while latest is None or query_is_pending(latest):
+        if delay:
+            if wait_seconds is None or time.monotonic() + delay >= deadline:
+                break
+            time.sleep(delay)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        delay = 3
+        video_id = latest.get("videoId") if latest else None
+        try:
+            latest = get_query_status(cfg, run_id, video_id, min(remaining, 30))
+            poll_error = None
+        except ApiResponseError as error:
+            poll_error = str(error)
+            if error.status not in (408, 429) and error.status < 500:
+                break
+        except (TimeoutError, urllib.error.URLError, ConnectionError, json.JSONDecodeError) as error:
+            poll_error = str(error)
+    return latest, poll_error
 
 
 def render_account_welcome_md(account, is_first_setup=False):
@@ -434,8 +496,8 @@ def main():
                 "video --video-id <#1|uuid>",
                 "words [--page 1] [--json]",
                 "add-word --word <词> [--brand <品牌>|--brand-id <UUID>] [--alternative <备选词>]...",
-                "query [--url <口令或链接>] [--video-id <#1|uuid>] [--word <词>]... [--wait]",
-                "query-status --run-id <任务 ID>",
+                "query [--url <口令或链接>] [--video-id <#1|uuid>] [--word <词>]... [--no-wait] [--timeout-ms 45000]",
+                "query-status --run-id <任务 ID> [--no-wait] [--timeout-ms 45000]",
                 "schedule [--url <链接>] [--video-id <#1|uuid>] --word <词> [--word <词>]... [--interval 60]",
                 "schedule-toggle --id <scheduleId> --enabled <true|false>",
                 "real-search-quote --video-id <#1|uuid> [--quantity 20]",
@@ -534,11 +596,17 @@ def main():
         return
 
     if cmd == "query-status":
-        item = get_query_status(cfg, flags.get("run-id"))
-        print(json.dumps(format_query_result(item, full_json), ensure_ascii=False, indent=2))
+        run_id = flags.get("run-id")
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise RuntimeError("请通过 --run-id 提供蓝词查询任务 ID。")
+        run_id = run_id.strip()
+        item, poll_error = follow_query(cfg, run_id, None, query_wait_seconds(flags))
+        result = format_query_result(item, full_json, run_id, poll_error)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return
 
     if cmd == "query":
+        wait_seconds = query_wait_seconds(flags)
         body = {}
         if isinstance(flags.get("url"), str):
             body["url"] = flags["url"]
@@ -548,22 +616,10 @@ def main():
         req_id = str(flags.get("idempotency-key") or uuid.uuid4())
         submitted = api_request(cfg, "POST", "blue-terms/queries", body, {"Idempotency-Key": req_id})
 
-        latest = submitted
-        if flags.get("wait"):
-            deadline = time.monotonic() + float(flags.get("timeout-ms", 120000)) / 1000.0
-            while query_is_pending(latest) and time.monotonic() + 3 < deadline:
-                time.sleep(3)
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                try:
-                    latest = get_query_status(cfg, submitted["id"], submitted["videoId"], min(remaining, 30))
-                except (TimeoutError, urllib.error.URLError) as exc:
-                    timed_out = isinstance(exc, TimeoutError) or isinstance(exc.reason, TimeoutError)
-                    if not timed_out or remaining > 30:
-                        raise
-                    break
-        print(json.dumps(format_query_result(latest, full_json), ensure_ascii=False, indent=2))
+        run_id = submitted["id"]
+        latest, poll_error = follow_query(cfg, run_id, submitted, wait_seconds)
+        result = format_query_result(latest, full_json, run_id, poll_error)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return
 
     if cmd == "schedule":

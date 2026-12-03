@@ -21,7 +21,7 @@ metadata:
 
 ## 2. 极速输出规范（直接复用 `summaryMarkdown`，不复读冗余信息）
 1. 直接展示工具摘要。巡检默认每条视频一行。要看一条就用 `doudana_video`，用户要展开本页才传 `details: true`。详细模式完整展示标题、出词和占比。模板见 [references/templates.md](references/templates.md)。
-2. 新核验默认返回任务编号。用户要看进度时用 `doudana_query_status` 读取这条任务。明确要求等到结果时才传 `wait: true`。
+2. 新核验默认等待结果。工具返回「排队中」或「查询中」时，继续用该任务编号调用 `doudana_query_status`，CLI 用返回的 `resumeCommand`。完成或失败后再给最终结果，同一轮只提交一次。超过约 90 秒仍无结果时，告知当前进度和任务编号。用户明确只要提交或查看当前进度时才传 `wait: false`（CLI 用 `--no-wait`）。
 3. 展示时用 `#1`、`#2` 指代视频。出词统计使用百分比。
 4. **计费口径**：平台统一采用人民币「账户余额（`¥X.XX`）」结算，**严禁出现“积分”字样**。
 5. **真人搜下单**：先调用 `real-search-quote` 展示报价，得到用户明确确认后才加 `--confirm` 下单。
@@ -32,9 +32,9 @@ metadata:
 - `videos [--page 1] [--status matched|unmatched|checking|failed] [--q "词"] [--details]` — 关注视频巡检
 - `words [--page 1]` — 查看主词、备选词和品牌
 - `add-word --word "主词" [--brand "品牌"] [--alternative "备选词"]...` — 保存目标词
-- `query --url "抖音口令或链接" --word "目标蓝词" [--wait]` 或 `query --video-id <id>` — 提交新查询
+- `query --url "抖音口令或链接" --word "目标蓝词" [--no-wait]` 或 `query --video-id <id>` — 提交并等待新查询
 - `query --video-id '#1' --word "主词 A" --word "主词 B"` — 同一轮查多个已保存的同品牌主词，定时监控同样支持重复传 `--word`
-- `query-status --run-id <任务编号>` — 查看指定查询进度或结果
+- `query-status --run-id <任务编号> [--no-wait]` — 续查指定任务的结果
 - `schedule --url "链接" --word "词" --interval 60` / `schedule-toggle --id <id> --enabled false`
 - `real-search-quote --video-id <id> --quantity 20` → 确认后 `real-search-order --video-id <id> --quantity 20 --confirm`
 （仅需脚本二次读取全量原始 JSON 字段时追加 `--json`）
