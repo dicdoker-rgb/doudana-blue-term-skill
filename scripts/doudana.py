@@ -245,8 +245,48 @@ def render_query_md(res):
     return f"### 🎯 抖音评论区置顶蓝词 · 核验播报\n\n{block}"
 
 
+def render_account_welcome_md(account, is_first_setup=False):
+    user = account.get("user") or {}
+    user_name = clean_inline(user.get("name") or user.get("username") or "用户")
+    balance_cents = int(account.get("balanceCents") or 0)
+    balance_yuan = account.get("balanceYuan") or "¥0.00"
+    pricing = account.get("pricing") or {}
+    schedule_yuan = pricing.get("blueTermScheduleYuan") or "¥1.00"
+    real_search_yuan = pricing.get("realSearchUnitYuan") or "待定"
+    low_balance = balance_cents < 500
+    title_line = (
+        "### 👋 绑定成功！我是您的抖达那蓝词监控与真人搜助手"
+        if is_first_setup
+        else "### 👋 抖达那蓝词监控与真人搜助手 · 账户概览"
+    )
+    lines = [
+        title_line,
+        "",
+        "已为您接通抖达那真机蓝词监测系统，以后无需来回切换网页，在这里用自然语言就能随时使唤我：",
+        "- **📊 关注列表日常巡检**：随时汇总关注视频的目标蓝词命中占比、掉词预警与全部真实出词分布；",
+        "- **🎯 丢链接/口令即时测词**：直接发我一条抖音分享口令或作品链接，真机实时核验评论区置顶出词；",
+        "- **⏱️ 定时监控管理**：一键为重点视频开启、调整或暂停定时蓝词追踪；",
+        "- **🚀 真人搜补量下单**：对掉词或低占比视频，先帮您报价确认，确认后再从余额下单。",
+        "",
+        f"- **绑定账号**：`{user_name}`",
+        f"- **账户余额**：`{balance_yuan}` ｜ **收费参考**：即时查蓝词 **免费** · 定时监控 `{schedule_yuan}`/轮 · 真人搜 `{real_search_yuan}`/次",
+    ]
+    if low_balance:
+        lines.append(
+            f"- **💡 余额与充值提醒**：当前余额仅 `{balance_yuan}`。**查看关注列表与即时查蓝词完全免费**；如需使用定时监控或真人搜补量，请先前往 [抖达那 · 余额充值](https://doudana.com/points) 充值，以免任务无法开启。"
+        )
+    else:
+        lines.append("- **✅ 账户状态**：余额充足，各项查词、定时监控与真人搜下单均可正常使用。")
+    lines.extend(["", "💬 **现在就能对我说**：*“帮我查一下我关注的视频今天蓝词情况”*，或直接发一段抖音口令给我！"])
+    return "\n".join(lines)
+
+
 def render_quote_md(q):
-    afford = "✅ 余额充足" if q.get("canAfford") else "❌ 余额不足，请先前往网页端充值"
+    afford = (
+        "✅ 余额充足"
+        if q.get("canAfford")
+        else "❌ 余额不足，请前往 [抖达那 · 余额充值](https://doudana.com/points) 充值"
+    )
     return "\n".join([
         "### 🧾 真人搜补量 · 下单前确认单",
         f"- **搜索目标词**：`{q.get('targetWord') or '未设置'}`",
@@ -306,10 +346,18 @@ def main():
         base_url = str(flags.get("base-url") or DEFAULT_BASE_URL).strip().rstrip("/")
         if not key.startswith("ddn_live_"):
             raise RuntimeError("请提供以 ddn_live_ 开头的有效抖达那 API Key。")
+        is_first_setup = not CONFIG_FILE.is_file()
         cfg = {"apiKey": key, "baseUrl": base_url}
         account = api_request(cfg, "GET", "account")
         save_config(cfg)
-        print(json.dumps({"configured": True, "configFile": str(CONFIG_FILE), "baseUrl": base_url, "account": account}, ensure_ascii=False, indent=2))
+        print(json.dumps({
+            "summaryMarkdown": render_account_welcome_md(account, True),
+            "configured": True,
+            "isFirstSetup": is_first_setup,
+            "configFile": str(CONFIG_FILE),
+            "baseUrl": base_url,
+            "account": account,
+        }, ensure_ascii=False, indent=2))
         return
 
     cfg = load_config()
@@ -319,7 +367,11 @@ def main():
         cfg["apiKey"] = flags["key"].strip()
 
     if cmd == "account":
-        print(json.dumps(api_request(cfg, "GET", "account"), ensure_ascii=False, indent=2))
+        res = api_request(cfg, "GET", "account")
+        print(json.dumps({
+            "summaryMarkdown": render_account_welcome_md(res, False),
+            **res,
+        }, ensure_ascii=False, indent=2))
         return
 
     if cmd == "videos":
