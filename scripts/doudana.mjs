@@ -237,16 +237,20 @@ async function main() {
     const quantity = Number(flags.quantity || 20)
     const quote = await apiRequest(cfg, 'GET', `real-search/videos/${encodeURIComponent(videoId)}`)
     const totalPoints = quote.unitPrice != null ? quote.unitPrice * quantity : null
+    const fmtYuan = (cents) => (cents == null ? null : `¥${(cents / 100).toFixed(2)}`)
     console.log(
       JSON.stringify(
         {
           videoId,
           targetWord: quote.target,
-          unitPricePoints: quote.unitPrice,
+          unitPriceCents: quote.unitPrice,
+          unitPriceYuan: fmtYuan(quote.unitPrice),
           requestedQuantity: quantity,
-          estimatedTotalPoints: totalPoints,
+          estimatedTotalCents: totalPoints,
+          estimatedTotalYuan: fmtYuan(totalPoints),
           remainingQuota: quote.remaining,
-          currentBalancePoints: quote.balance,
+          currentBalanceCents: quote.balance,
+          currentBalanceYuan: fmtYuan(quote.balance),
           canAfford: totalPoints !== null ? quote.balance >= totalPoints : false,
         },
         null,

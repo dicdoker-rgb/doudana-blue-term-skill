@@ -196,14 +196,18 @@ def main():
         quote = api_request(cfg, "GET", f"real-search/videos/{urllib.parse.quote(vid)}")
         unit = quote.get("unitPrice")
         total = unit * qty if unit is not None else None
+        fmt = lambda c: None if c is None else f"¥{c / 100:.2f}"
         print(json.dumps({
             "videoId": vid,
             "targetWord": quote.get("target"),
-            "unitPricePoints": unit,
+            "unitPriceCents": unit,
+            "unitPriceYuan": fmt(unit),
             "requestedQuantity": qty,
-            "estimatedTotalPoints": total,
+            "estimatedTotalCents": total,
+            "estimatedTotalYuan": fmt(total),
             "remainingQuota": quote.get("remaining"),
-            "currentBalancePoints": quote.get("balance"),
+            "currentBalanceCents": quote.get("balance"),
+            "currentBalanceYuan": fmt(quote.get("balance")),
             "canAfford": (quote.get("balance", 0) >= total) if total is not None else False,
         }, ensure_ascii=False, indent=2))
         return
