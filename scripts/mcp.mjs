@@ -4,7 +4,7 @@ import { renderQueryMarkdown, runAction } from './doudana.mjs'
 
 const SERVER_INFO = {
   name: 'doudana-blue-term',
-  version: '1.1.3',
+  version: '1.1.4',
 }
 
 const BRAND_FIELDS = {
@@ -23,6 +23,29 @@ const QUERY_WAIT = {
   type: 'boolean',
   default: true,
   description: '默认等待本轮结果。用户只要任务编号或当前进度时传 false。',
+}
+
+const QUOTE_VIDEO = {
+  url: { type: 'string', description: '抖音分享口令、短链或作品长链' },
+  videoId: { type: 'string', description: '已关注视频 UUID 或列表序号（如 #1）' },
+}
+
+const SCHEDULE_DURATION = {
+  days: { type: 'integer', minimum: 0, description: '监控天数' },
+  hours: { type: 'integer', minimum: 0, description: '监控小时数，每满 24 小时折合 1 天' },
+  intervalMinutes: { type: 'integer', minimum: 1, description: '每轮查询的间隔分钟数，默认 60' },
+}
+
+const EXPECTED_PRICE = {
+  type: 'integer',
+  minimum: 0,
+  description: '已确认的报价金额，单位为人民币分。报价为 0 可以直接提交；正数必须先取得用户确认。',
+}
+
+const IDEMPOTENCY_KEY = {
+  type: 'string',
+  format: 'uuid',
+  description: '本次操作编号，网络结果不明确时使用原编号重试',
 }
 
 const TOOLS = [
@@ -98,16 +121,23 @@ const TOOLS = [
     },
   },
   {
+    name: 'doudana_query_quote',
+    description: '只读查询某条视频本次蓝词查询的费用和余额；传入 URL 或视频编号之一。',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: QUOTE_VIDEO },
+  },
+  {
     name: 'doudana_query',
-    description: '用户发来抖音作品链接或分享口令、要求再查或复查时，提交新一轮真机蓝词核验。重复发送同一作品也重新核验。默认等待并保留核验播报的格式。若仍在采集，用 doudana_query_status 和当前任务编号继续。首次查询可传一个目标词或同一品牌下的多个已保存目标词。',
+    description: '提交新一轮蓝词核验。重复发送同一作品也是新一轮。先用 doudana_query_quote 取得报价，有费用时让用户确认金额，再提交。查询中用 doudana_query_status 和当前任务编号继续。',
     inputSchema: {
       type: 'object',
       properties: {
-        url: { type: 'string', description: '抖音分享口令、v.douyin.com 短链或作品长链' },
-        videoId: { type: 'string', description: '已关注视频 UUID 或列表序号（如 #1）' },
+        ...QUOTE_VIDEO,
         word: { type: 'string', description: '单个目标蓝词，与 words 二选一。已有监控视频按原目标复查时可省略' },
         words: TARGET_WORDS,
         ...BRAND_FIELDS,
+        expectedPriceCents: EXPECTED_PRICE,
+        idempotencyKey: IDEMPOTENCY_KEY,
         wait: QUERY_WAIT,
       },
     },
@@ -125,17 +155,24 @@ const TOOLS = [
     },
   },
   {
+    name: 'doudana_schedule_quote',
+    description: '按天和小时计算定时监控订单报价，只读取价格和余额。需要填写监控时长，查询间隔是另一项设置。',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: SCHEDULE_DURATION },
+  },
+  {
     name: 'doudana_schedule',
-    description: '开启或调整某条视频的定时蓝词监控，或启停已有定时任务。',
+    description: '新建定时监控订单。先报价，再根据用户确认的时长、查询间隔和金额提交。传 scheduleId 和 enabled 时只启停已有定时任务。',
     inputSchema: {
       type: 'object',
       properties: {
-        url: { type: 'string', description: '抖音链接或口令' },
-        videoId: { type: 'string', description: '视频 UUID 或序号（如 #1）' },
+        ...QUOTE_VIDEO,
         word: { type: 'string', description: '单个目标蓝词，与 words 二选一' },
         words: TARGET_WORDS,
         ...BRAND_FIELDS,
-        intervalMinutes: { type: 'integer', description: '监控间隔分钟数（如 15/30/60），默认 60' },
+        ...SCHEDULE_DURATION,
+        expectedPriceCents: EXPECTED_PRICE,
+        idempotencyKey: IDEMPOTENCY_KEY,
         scheduleId: { type: 'string', description: '若是启停已有任务，传 scheduleId + enabled' },
         enabled: { type: 'boolean', description: '开启或暂停已有定时任务' },
       },
@@ -219,6 +256,9 @@ async function handleToolCall(name, args = {}, progressToken) {
       }
       break
     }
+    case 'doudana_query_quote':
+      result = await runAction('query-quote', { url: args.url, videoId: args.videoId })
+      break
     case 'doudana_query': {
       const wantsProgress =
         args.wait !== false &&
@@ -230,6 +270,8 @@ async function handleToolCall(name, args = {}, progressToken) {
         words: args.words,
         brand: args.brand,
         brandId: args.brandId,
+        expectedPriceCents: args.expectedPriceCents,
+        idempotencyKey: args.idempotencyKey,
         wait: args.wait,
         onQueryAccepted: wantsProgress
           ? ({ id, checking }) => {
@@ -254,6 +296,13 @@ async function handleToolCall(name, args = {}, progressToken) {
         wait: args.wait,
       })
       break
+    case 'doudana_schedule_quote':
+      result = await runAction('schedule-quote', {
+        days: args.days,
+        hours: args.hours,
+        intervalMinutes: args.intervalMinutes,
+      })
+      break
     case 'doudana_schedule':
       if (args.scheduleId) {
         result = await runAction('schedule-toggle', {
@@ -268,7 +317,11 @@ async function handleToolCall(name, args = {}, progressToken) {
           words: args.words,
           brand: args.brand,
           brandId: args.brandId,
-          intervalMinutes: args.intervalMinutes ?? 60,
+          days: args.days,
+          hours: args.hours,
+          intervalMinutes: args.intervalMinutes,
+          expectedPriceCents: args.expectedPriceCents,
+          idempotencyKey: args.idempotencyKey,
         })
       }
       break
@@ -295,6 +348,10 @@ async function handleToolCall(name, args = {}, progressToken) {
       : result.summaryMarkdown
     : JSON.stringify(result, null, 2)
   let structuredContent
+  if (name === 'doudana_query_quote' || name === 'doudana_schedule_quote') {
+    const { summaryMarkdown: _summary, ...quote } = result
+    structuredContent = quote
+  }
   if (name === 'doudana_query' || name === 'doudana_query_status') {
     text += `\n\n任务编号 \`${result.id}\``
     structuredContent = {

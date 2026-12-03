@@ -106,7 +106,7 @@ def api_request(cfg, method, path, body=None, extra_headers=None, timeout=30):
     headers = {
         "Accept": "application/json",
         "Authorization": f"Bearer {cfg['apiKey']}",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.3",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.4",
     }
     data = None
     if body is not None:
@@ -464,13 +464,68 @@ def follow_query(cfg, run_id, latest, wait_seconds):
     return latest, poll_error
 
 
+def format_cents(value):
+    if type(value) is not int:
+        return "—"
+    magnitude = abs(value)
+    return f"{'-' if value < 0 else ''}¥{magnitude // 100}.{magnitude % 100:02d}"
+
+
+def read_int(value, label):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+        value = int(value)
+    if type(value) is not int or not 0 <= value <= 9007199254740991:
+        raise RuntimeError(f"请提供有效的{label}。")
+    return value
+
+
+def schedule_duration(flags):
+    days = read_int(flags.get("days", 0), "监控天数")
+    hours = read_int(flags.get("hours", 0), "监控小时数")
+    interval_minutes = read_int(flags.get("interval", 60), "查询间隔")
+    total_hours = days * 24 + hours
+    if not 1 <= total_hours <= 9007199254740991:
+        raise RuntimeError("请填写至少 1 小时的监控时长。")
+    if not 1 <= interval_minutes <= total_hours * 60:
+        raise RuntimeError("查询间隔需为正数且不超过监控时长。")
+    days, hours = divmod(total_hours, 24)
+    return {"days": days, "hours": hours, "intervalMinutes": interval_minutes}
+
+
+def query_quote_input(flags, positional_video=None):
+    video_id = resolve_video_ref(flags.get("video-id") or positional_video)
+    url = flags["url"].strip() if isinstance(flags.get("url"), str) else ""
+    if bool(video_id) == bool(url):
+        raise RuntimeError("请提供一个视频编号或抖音作品链接。")
+    return {"videoId": video_id} if video_id else {"url": url}
+
+
+def render_service_quote(title, price_cents, balance_cents, detail=None):
+    lines = [f"### {title}报价"]
+    if detail:
+        lines.append(detail)
+    cost = "免费" if price_cents == 0 else format_cents(price_cents)
+    lines.extend([f"- **本次费用**：**{cost}**", f"- **当前余额**：{format_cents(balance_cents)}"])
+    if price_cents > balance_cents:
+        lines.append("- **余额不足**")
+    return "\n".join(lines)
+
+
 def render_account_welcome_md(account, is_first_setup=False):
     user = account.get("user") or {}
     user_name = clean_inline(user.get("name") or user.get("username") or "用户")
     balance_cents = int(account.get("balanceCents") or 0)
     balance_yuan = account.get("balanceYuan") or "¥0.00"
     pricing = account.get("pricing") or {}
-    schedule_yuan = pricing.get("blueTermScheduleYuan") or "¥1.00"
+    service = account.get("servicePricing") or {}
+    query_cents = service.get("queryPriceCents")
+    query_price = f"首查免费，后续 {format_cents(query_cents)}/次" if type(query_cents) is int else "以查询报价为准"
+    day_price, hour_price = service.get("monitorDayPriceCents"), service.get("monitorHourPriceCents")
+    monitor_price = (
+        f"{format_cents(day_price)}/天、{format_cents(hour_price)}/小时"
+        if day_price is not None and hour_price is not None
+        else "暂未配置"
+    )
     real_search_yuan = pricing.get("realSearchUnitYuan") or "待定"
     low_balance = balance_cents < 500
     title_line = (
@@ -488,14 +543,12 @@ def render_account_welcome_md(account, is_first_setup=False):
         "- **🚀 真人搜补量下单**：对掉词或低占比视频，先帮您报价确认，确认后再从余额下单。",
         "",
         f"- **绑定账号**：`{user_name}`",
-        f"- **账户余额**：`{balance_yuan}` ｜ **收费参考**：即时查蓝词 **免费** · 定时监控 `{schedule_yuan}`/轮 · 真人搜 `{real_search_yuan}`/次",
+        f"- **账户余额**：`{balance_yuan}` ｜ **收费参考**：蓝词查询 {query_price} · 定时监控 {monitor_price} · 真人搜 `{real_search_yuan}`/次",
     ]
     if low_balance:
         lines.append(
-            f"- **💡 余额与充值提醒**：当前余额仅 `{balance_yuan}`。**查看关注列表与即时查蓝词完全免费**；如需使用定时监控或真人搜补量，请先前往 [Doudana · 余额充值](https://doudana.com/points) 充值，以免任务无法开启。"
+            f"- **💡 余额与充值提醒**：当前余额仅 `{balance_yuan}`。查询费用以本次报价为准，余额不足时可前往 [Doudana · 余额充值](https://doudana.com/points)。"
         )
-    else:
-        lines.append("- **✅ 账户状态**：余额充足，各项查词、定时监控与真人搜下单均可正常使用。")
     lines.extend(["", "💬 **现在就能对我说**：*“帮我查一下我关注的视频今天蓝词情况”*，或直接发一段抖音口令给我！"])
     return "\n".join(lines)
 
@@ -531,9 +584,11 @@ def main():
                 "video --video-id <#1|uuid>",
                 "words [--page 1] [--json]",
                 "add-word --word <词> [--brand <品牌>|--brand-id <UUID>] [--alternative <备选词>]...",
-                "query [--url <口令或链接>] [--video-id <#1|uuid>] [--word <词>]... [--no-wait] [--timeout-ms 45000]",
+                "query-quote --url <口令或链接> | --video-id <#1|uuid>",
+                "query [--url <口令或链接>] [--video-id <#1|uuid>] [--word <词>]... [--expected-price-cents <分>] [--no-wait]",
                 "query-status --run-id <任务 ID> [--no-wait] [--timeout-ms 45000]",
-                "schedule [--url <链接>] [--video-id <#1|uuid>] --word <词> [--word <词>]... [--interval 60]",
+                "schedule-quote [--days <天>] [--hours <小时>] [--interval 60]",
+                "schedule [--url <链接>] [--video-id <#1|uuid>] --word <词>... [--days <天>] [--hours <小时>] [--interval 60] --expected-price-cents <分>",
                 "schedule-toggle --id <scheduleId> --enabled <true|false>",
                 "real-search-quote --video-id <#1|uuid> [--quantity 20]",
                 "real-search-order --video-id <#1|uuid> --quantity <N> --confirm",
@@ -630,6 +685,12 @@ def main():
         print(json.dumps(api_request(cfg, "GET", f"blue-terms/videos/{urllib.parse.quote(vid)}"), ensure_ascii=False, indent=2))
         return
 
+    if cmd == "query-quote":
+        quote = api_request(cfg, "POST", "blue-terms/query-quote", query_quote_input(flags, pos[0] if pos else None))
+        summary = render_service_quote("蓝词查询", quote["priceCents"], quote["balanceCents"])
+        print(json.dumps({"summaryMarkdown": summary, **quote}, ensure_ascii=False, indent=2))
+        return
+
     if cmd == "query-status":
         run_id = flags.get("run-id")
         if not isinstance(run_id, str) or not run_id.strip():
@@ -647,6 +708,8 @@ def main():
             body["url"] = flags["url"]
         if isinstance(flags.get("video-id"), str):
             body["videoId"] = resolve_video_ref(flags["video-id"])
+        if "expected-price-cents" in flags:
+            body["expectedPriceCents"] = read_int(flags["expected-price-cents"], "已确认金额（分）")
         body.update(target_word_payload(cfg, flags))
         req_id = str(flags.get("idempotency-key") or uuid.uuid4())
         submitted = api_request(cfg, "POST", "blue-terms/queries", body, {"Idempotency-Key": req_id})
@@ -657,14 +720,40 @@ def main():
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
 
+    if cmd == "schedule-quote":
+        duration = schedule_duration(flags)
+        account = api_request(cfg, "GET", "account")
+        service = account.get("servicePricing") or {}
+        day_price, hour_price = service.get("monitorDayPriceCents"), service.get("monitorHourPriceCents")
+        if day_price is None or hour_price is None:
+            raise RuntimeError("定时监控暂未定价。")
+        price_cents = duration["days"] * day_price + duration["hours"] * hour_price
+        if not 0 <= price_cents <= 9007199254740991:
+            raise RuntimeError("监控时长超出可报价范围。")
+        balance_cents = account["balanceCents"]
+        detail = f"- **监控时长**：{duration['days']} 天 {duration['hours']} 小时 · 每 {duration['intervalMinutes']} 分钟查询一轮"
+        result = {
+            "summaryMarkdown": render_service_quote("定时监控", price_cents, balance_cents, detail),
+            **duration,
+            "priceCents": price_cents,
+            "balanceCents": balance_cents,
+            "free": price_cents == 0,
+        }
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
     if cmd == "schedule":
-        body = {"intervalMinutes": int(flags.get("interval") or 60)}
-        if isinstance(flags.get("url"), str):
-            body["url"] = flags["url"]
-        if isinstance(flags.get("video-id"), str):
-            body["videoId"] = resolve_video_ref(flags["video-id"])
-        body.update(target_word_payload(cfg, flags))
-        print(json.dumps(api_request(cfg, "POST", "blue-terms/schedules", body), ensure_ascii=False, indent=2))
+        if "expected-price-cents" not in flags:
+            raise RuntimeError("请先获取定时监控报价并确认金额。")
+        body = {
+            **query_quote_input(flags),
+            **schedule_duration(flags),
+            "expectedPriceCents": read_int(flags["expected-price-cents"], "已确认金额（分）"),
+            **target_word_payload(cfg, flags),
+        }
+        req_id = str(flags.get("idempotency-key") or uuid.uuid4())
+        result = api_request(cfg, "POST", "blue-terms/schedules", body, {"Idempotency-Key": req_id})
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return
 
     if cmd == "schedule-toggle":

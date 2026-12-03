@@ -117,7 +117,7 @@ export async function apiRequest(cfg, method, path, body, extraHeaders = {}, sig
     method,
     headers: {
       Accept: 'application/json',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.3',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.4',
       Authorization: `Bearer ${cfg.apiKey}`,
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...extraHeaders,
@@ -438,11 +438,68 @@ async function waitForQuery(cfg, initial, deadline, fullJson, submitted = false)
   return formatQueryResult(latest, fullJson, { submitted, pollError, pollRetryable })
 }
 
+function formatCents(value) {
+  if (!Number.isSafeInteger(value)) return '—'
+  const cents = BigInt(value)
+  const magnitude = cents < 0n ? -cents : cents
+  return `${cents < 0n ? '-' : ''}¥${magnitude / 100n}.${String(magnitude % 100n).padStart(2, '0')}`
+}
+
+function readInteger(value, label) {
+  const number =
+    typeof value === 'string' && /^\d+$/u.test(value)
+      ? Number(value)
+      : value
+  if (!Number.isSafeInteger(number) || number < 0) {
+    throw new Error(`请提供有效的${label}。`)
+  }
+  return number
+}
+
+function scheduleDuration(params) {
+  const enteredDays = readInteger(params.days ?? 0, '监控天数')
+  const enteredHours = readInteger(params.hours ?? 0, '监控小时数')
+  const intervalMinutes = readInteger(params.intervalMinutes ?? 60, '查询间隔')
+  const totalHours = enteredDays * 24 + enteredHours
+  if (!Number.isSafeInteger(totalHours) || totalHours < 1) {
+    throw new Error('请填写至少 1 小时的监控时长。')
+  }
+  if (intervalMinutes < 1 || totalHours < intervalMinutes / 60) {
+    throw new Error('查询间隔需为正数且不超过监控时长。')
+  }
+  return { days: Math.floor(totalHours / 24), hours: totalHours % 24, intervalMinutes }
+}
+
+function queryQuoteInput(params) {
+  const videoId = resolveVideoRef(params.videoId)
+  const url = typeof params.url === 'string' ? params.url.trim() : ''
+  if (Boolean(videoId) === Boolean(url)) {
+    throw new Error('请提供一个视频编号或抖音作品链接。')
+  }
+  return videoId ? { videoId } : { url }
+}
+
+function renderServiceQuote(title, priceCents, balanceCents, detail) {
+  return [
+    `### ${title}报价`,
+    ...(detail ? [detail] : []),
+    `- **本次费用**：**${priceCents === 0 ? '免费' : formatCents(priceCents)}**`,
+    `- **当前余额**：${formatCents(balanceCents)}`,
+    ...(priceCents > balanceCents ? ['- **余额不足**'] : []),
+  ].join('\n')
+}
+
 export function renderAccountWelcomeMarkdown(account, isFirstSetup = false) {
   const userName = cleanInline(account?.user?.name || account?.user?.username || '用户')
   const balanceCents = Number(account?.balanceCents ?? 0)
   const balanceYuan = account?.balanceYuan || '¥0.00'
-  const scheduleYuan = account?.pricing?.blueTermScheduleYuan || '¥1.00'
+  const service = account.servicePricing
+  const queryPrice = Number.isSafeInteger(service?.queryPriceCents)
+    ? `首查免费，后续 ${formatCents(service.queryPriceCents)}/次`
+    : '以查询报价为准'
+  const monitorPrice = service?.monitorDayPriceCents != null && service?.monitorHourPriceCents != null
+    ? `${formatCents(service.monitorDayPriceCents)}/天、${formatCents(service.monitorHourPriceCents)}/小时`
+    : '暂未配置'
   const realSearchYuan = account?.pricing?.realSearchUnitYuan || '待定'
   const lowBalance = balanceCents < 500
   const titleLine = isFirstSetup
@@ -459,15 +516,13 @@ export function renderAccountWelcomeMarkdown(account, isFirstSetup = false) {
     '- **🚀 真人搜补量下单**：对掉词或低占比视频，先帮您报价确认，确认后再从余额下单。',
     '',
     `- **绑定账号**：\`${userName}\``,
-    `- **账户余额**：\`${balanceYuan}\` ｜ **收费参考**：即时查蓝词 **免费** · 定时监控 \`${scheduleYuan}\`/轮 · 真人搜 \`${realSearchYuan}\`/次`,
+    `- **账户余额**：\`${balanceYuan}\` ｜ **收费参考**：蓝词查询 ${queryPrice} · 定时监控 ${monitorPrice} · 真人搜 \`${realSearchYuan}\`/次`,
   ]
 
   if (lowBalance) {
     lines.push(
-      `- **💡 余额与充值提醒**：当前余额仅 \`${balanceYuan}\`。**查看关注列表与即时查蓝词完全免费**；如需使用定时监控或真人搜补量，请先前往 [Doudana · 余额充值](https://doudana.com/points) 充值，以免任务无法开启。`
+      `- **💡 余额与充值提醒**：当前余额仅 \`${balanceYuan}\`。查询费用以本次报价为准，余额不足时可前往 [Doudana · 余额充值](https://doudana.com/points)。`
     )
-  } else {
-    lines.push('- **✅ 账户状态**：余额充足，各项查词、定时监控与真人搜下单均可正常使用。')
   }
 
   lines.push('', '💬 **现在就能对我说**：*“帮我查一下我关注的视频今天蓝词情况”*，或直接发一段抖音口令给我！')
@@ -597,6 +652,14 @@ export async function runAction(command, params = {}) {
     return apiRequest(cfg, 'GET', `blue-terms/videos/${encodeURIComponent(videoId)}`)
   }
 
+  if (command === 'query-quote') {
+    const quote = await apiRequest(cfg, 'POST', 'blue-terms/query-quote', queryQuoteInput(params))
+    return {
+      summaryMarkdown: renderServiceQuote('蓝词查询', quote.priceCents, quote.balanceCents),
+      ...quote,
+    }
+  }
+
   if (command === 'query-status') {
     const runId = typeof params.runId === 'string' ? params.runId.trim() : ''
     if (!runId) throw new Error('请通过 --run-id 提供蓝词查询任务 ID。')
@@ -627,6 +690,9 @@ export async function runAction(command, params = {}) {
     const body = { ...await targetWordFields(cfg, params), fresh: true }
     if (params.url) body.url = String(params.url)
     if (params.videoId) body.videoId = resolveVideoRef(params.videoId)
+    if (params.expectedPriceCents !== undefined) {
+      body.expectedPriceCents = readInteger(params.expectedPriceCents, '已确认金额（分）')
+    }
     const requestId = params.idempotencyKey || randomUUID()
 
     const submitted = await apiRequest(cfg, 'POST', 'blue-terms/queries', body, {
@@ -641,14 +707,40 @@ export async function runAction(command, params = {}) {
       : waitForQuery(cfg, submitted, performance.now() + timeout, fullJson, true)
   }
 
+  if (command === 'schedule-quote') {
+    const duration = scheduleDuration(params)
+    const account = await apiRequest(cfg, 'GET', 'account')
+    const { monitorDayPriceCents, monitorHourPriceCents } = account.servicePricing ?? {}
+    if (monitorDayPriceCents == null || monitorHourPriceCents == null) {
+      throw new Error('定时监控暂未定价。')
+    }
+    const priceCents = duration.days * monitorDayPriceCents + duration.hours * monitorHourPriceCents
+    if (!Number.isSafeInteger(priceCents)) throw new Error('监控时长超出可报价范围。')
+    const detail = `- **监控时长**：${duration.days} 天 ${duration.hours} 小时 · 每 ${duration.intervalMinutes} 分钟查询一轮`
+    return {
+      summaryMarkdown: renderServiceQuote('定时监控', priceCents, account.balanceCents, detail),
+      ...duration,
+      priceCents,
+      balanceCents: account.balanceCents,
+      free: priceCents === 0,
+    }
+  }
+
   if (command === 'schedule') {
+    if (params.expectedPriceCents === undefined) {
+      throw new Error('请先获取定时监控报价并确认金额。')
+    }
+    const expectedPriceCents = readInteger(params.expectedPriceCents, '已确认金额（分）')
+    const duration = scheduleDuration(params)
     const body = {
       ...await targetWordFields(cfg, params),
-      intervalMinutes: Number(params.intervalMinutes || 60),
+      ...queryQuoteInput(params),
+      ...duration,
+      expectedPriceCents,
     }
-    if (params.url) body.url = String(params.url)
-    if (params.videoId) body.videoId = resolveVideoRef(params.videoId)
-    return apiRequest(cfg, 'POST', 'blue-terms/schedules', body)
+    return apiRequest(cfg, 'POST', 'blue-terms/schedules', body, {
+      'Idempotency-Key': params.idempotencyKey || randomUUID(),
+    })
   }
 
   if (command === 'schedule-toggle') {
@@ -727,9 +819,11 @@ async function cliMain() {
             'add-word --word <主词> [--brand <品牌>] [--alternative <备选词>]...',
             'videos [--page 1] [--status matched|unmatched|checking|failed] [--q <词>] [--details] [--json]',
             'video --video-id <#1|uuid>',
-            'query [--url <口令或链接>] [--video-id <#1|uuid>] [--word <词>]... [--brand <品牌>] [--no-wait]',
+            'query-quote --url <口令或链接> | --video-id <#1|uuid>',
+            'query [--url <口令或链接>] [--video-id <#1|uuid>] [--word <词>]... [--brand <品牌>] [--expected-price-cents <分>] [--no-wait]',
             'query-status --run-id <任务 ID> [--no-wait]',
-            'schedule [--url <链接>] [--video-id <#1|uuid>] --word <词>... [--brand <品牌>] [--interval 60]',
+            'schedule-quote [--days <天>] [--hours <小时>] [--interval 60]',
+            'schedule [--url <链接>] [--video-id <#1|uuid>] --word <词>... [--days <天>] [--hours <小时>] [--interval 60] --expected-price-cents <分>',
             'schedule-toggle --id <scheduleId> --enabled <true|false>',
             'real-search-quote --video-id <#1|uuid> [--quantity 20]',
             'real-search-order --video-id <#1|uuid> --quantity <N> --confirm',
@@ -751,7 +845,7 @@ async function cliMain() {
     view: flags.view,
     q: flags.q,
     details: Boolean(flags.details),
-    videoId: flags['video-id'] ?? (['video', 'real-search-quote', 'real-search-order'].includes(command) ? positional[0] : undefined),
+    videoId: flags['video-id'] ?? (['video', 'query-quote', 'real-search-quote', 'real-search-order'].includes(command) ? positional[0] : undefined),
     url: flags.url,
     word: flags.word?.length === 1 ? flags.word[0] : undefined,
     words: flags.word?.length > 1 ? flags.word : undefined,
@@ -762,6 +856,9 @@ async function cliMain() {
     timeoutMs: flags['timeout-ms'],
     runId: flags['run-id'],
     intervalMinutes: flags.interval,
+    days: flags.days,
+    hours: flags.hours,
+    expectedPriceCents: flags['expected-price-cents'],
     id: flags.id ?? (command === 'schedule-toggle' ? positional[0] : undefined),
     enabled: flags.enabled,
     quantity: flags.quantity,

@@ -49,10 +49,12 @@ curl -fsSL https://doudana.com/downloads/install.sh | bash
 ### 查询和巡检
 
 - `doudana_videos` 查看关注列表。用 `doudana_video` 查看一条的详细结果，或传 `details: true` 展开本页。CLI 对应 `videos --details`。
+- `doudana_query_quote` 查看蓝词查询费用。符合首查免费条件的报价为 0，付费时确认金额后再传给 `doudana_query.expectedPriceCents`。CLI 对应 `query-quote` 和 `--expected-price-cents`。
 - `doudana_query` 提交真机核验。等待时统一显示「查询中」。直接调用默认等待约 45 秒，传 `wait: false` 或 CLI 的 `--no-wait` 可先拿任务编号，再用 `doudana_query_status` 或 `query-status --run-id <任务编号>` 续查同一轮。
 - 再次发送同一视频链接会发起新一轮。播报包含北京时间、互动、出词比例，以及较上次同目标词有效结果的变化。
 - `doudana_words` 分页查看账号的主词、备选词和品牌。`doudana_add_word` 保存一个新主词，可同时填写多个备选词。账号有多个品牌时可以指定品牌。
 - 查同一条视频的多个词时，把已保存的同品牌主词传给 `doudana_query` 的 `words` 数组。定时监控使用相同选词规则。每个主词下的备选词自动计入命中。
+- `doudana_schedule_quote` 按天和小时报价，例如 30 小时按 1 天 6 小时计算。指定每轮查询的间隔，确认时长和总价后，用 `doudana_schedule` 下单。CLI 对应 `schedule-quote` 和 `schedule`。
 
 对话示例
 
@@ -82,8 +84,9 @@ curl -fsSL https://doudana.com/downloads/install.sh | bash
 | `GET /blue-terms/videos/:videoId` | `blue:read` | 获取单条视频历史核验与真人搜概况 |
 | `GET /blue-terms/words` | `blue:read` | 分页查看账号的目标词和备选词 |
 | `POST /blue-terms/words` | `blue:query` | 保存目标词，接口用逗号分隔的字符串传递备选词 |
-| `POST /blue-terms/queries` | `blue:query` | 提交抖音口令/链接执行真机核验；`fresh: true` 为本次提交发起独立一轮，同一 `Idempotency-Key` 仍关联同一轮 |
+| `POST /blue-terms/query-quote` | `blue:read` | 按视频编号或抖音作品链接查询本次费用和余额 |
+| `POST /blue-terms/queries` | `blue:query` | 提交真机核验；收费时须提供已确认的 `expectedPriceCents` 和 `Idempotency-Key` |
 | `GET /blue-terms/queries/:runId` | `blue:read` | 查询单轮蓝词核验状态与各词占比 |
-| `POST /blue-terms/schedules` | `blue:query` | 开启或更新定时蓝词监控 |
+| `POST /blue-terms/schedules` | `blue:query` | 创建定时监控订单，传 `days`、`hours`、`intervalMinutes`、已确认的 `expectedPriceCents` 和 `Idempotency-Key` |
 | `GET /real-search/videos/:videoId` | `blue:read` | 查询视频真人搜单价、剩余额度与余额 |
 | `POST /real-search/orders` | `real_search:order` | 提交真人搜订单（需携带 `Idempotency-Key: <UUID>`） |

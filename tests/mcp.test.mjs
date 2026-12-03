@@ -212,17 +212,18 @@ test('MCP forwards existing multi-target selections and their brand to query and
 
   const words = targetWords.map((target) => target.word)
   const wordIds = targetWords.map((target) => target.id)
+  const duration = { days: 1, hours: 2, expectedPriceCents: 1300 }
   await call('doudana_query', { videoId, words, brand: brand.name })
-  await call('doudana_schedule', { videoId, words, brandId: brand.id, intervalMinutes: 30 })
+  await call('doudana_schedule', { videoId, words, brandId: brand.id, intervalMinutes: 30, ...duration })
   await call('doudana_query', { videoId, word: words[0], brandId: brand.id })
-  await call('doudana_schedule', { videoId, word: words[0], brand: brand.name })
+  await call('doudana_schedule', { videoId, word: words[0], brand: brand.name, ...duration })
   await assert.rejects(() => call('doudana_query', { videoId, word: words[0], words }))
   assert.deepEqual(requests, [account, query, account, schedule, query, schedule])
   assert.deepEqual(bodies, [
     { route: query, body: { fresh: true, videoId, wordIds } },
-    { route: schedule, body: { videoId, wordIds, intervalMinutes: 30 } },
+    { route: schedule, body: { videoId, wordIds, intervalMinutes: 30, ...duration } },
     { route: query, body: { fresh: true, videoId, word: words[0], brandId: brand.id } },
-    { route: schedule, body: { videoId, word: words[0], brand: brand.name, intervalMinutes: 60 } },
+    { route: schedule, body: { videoId, word: words[0], brand: brand.name, intervalMinutes: 60, ...duration } },
   ])
 })
 
@@ -240,13 +241,14 @@ test('MCP schedule only combines primary targets from one brand and toggles an e
     [toggle]: { id: runId, enabled: false },
   })
   const words = targetWords.map((target) => target.word)
-  await assert.rejects(() => call('doudana_schedule', { videoId, words }), /同一品牌/)
+  const duration = { days: 1, expectedPriceCents: 1300 }
+  await assert.rejects(() => call('doudana_schedule', { videoId, words, ...duration }), /同一品牌/)
   await assert.rejects(
-    () => call('doudana_schedule', { videoId, words, brandId: brand.id }),
+    () => call('doudana_schedule', { videoId, words, brandId: brand.id, ...duration }),
     /尚未保存/,
   )
   await assert.rejects(
-    () => call('doudana_schedule', { videoId, words: [words[0], '备选甲'], brandId: brand.id }),
+    () => call('doudana_schedule', { videoId, words: [words[0], '备选甲'], brandId: brand.id, ...duration }),
     /尚未保存/,
   )
   await call('doudana_schedule', { scheduleId: runId, enabled: false })
@@ -278,6 +280,61 @@ test('MCP query with wait disabled returns a resumable run ID with one POST', as
     },
   })
   assert.deepEqual(requests, [route])
+})
+
+test('MCP reads a blue query quote without submitting and forwards the confirmed amount', async (t) => {
+  const quoteRoute = 'POST /blue-terms/query-quote'
+  const submitRoute = 'POST /blue-terms/queries'
+  const quote = { priceCents: 225, balanceCents: 900, free: false }
+  const { call, requests, bodies, idempotencyKeys } = await fixture(t, {
+    [quoteRoute]: quote,
+    [submitRoute]: { id: runId, videoId, ...video, run: selected },
+  })
+  const result = await call('doudana_query_quote', { videoId })
+  assert.deepEqual(result.structuredContent, quote)
+  assert.match(result.content[0].text, /¥2\.25/u)
+  assert.deepEqual(requests, [quoteRoute])
+  assert.deepEqual(idempotencyKeys, [])
+  await call('doudana_query', { videoId, expectedPriceCents: 225, idempotencyKey: runId })
+  assert.deepEqual(requests, [quoteRoute, submitRoute])
+  assert.deepEqual(idempotencyKeys, [runId])
+  assert.deepEqual(bodies[1], {
+    route: submitRoute,
+    body: { videoId, fresh: true, expectedPriceCents: 225 },
+  })
+})
+
+test('MCP schedule quote normalizes hours, then only submits with a confirmed amount', async (t) => {
+  const account = 'GET /account'
+  const submit = 'POST /blue-terms/schedules'
+  const { call, requests, bodies, idempotencyKeys } = await fixture(t, {
+    [account]: {
+      servicePricing: { monitorDayPriceCents: 500, monitorHourPriceCents: 125 },
+      balanceCents: 5000,
+    },
+    [submit]: { id: runId, videoId },
+  })
+  const quote = await call('doudana_schedule_quote', { hours: 30, intervalMinutes: 120 })
+  assert.deepEqual(quote.structuredContent, {
+    days: 1, hours: 6, intervalMinutes: 120, priceCents: 1250, balanceCents: 5000, free: false,
+  })
+  assert.match(quote.content[0].text, /¥12\.50/u)
+  await assert.rejects(() => call('doudana_schedule', { videoId, hours: 30 }), /确认金额/u)
+  assert.deepEqual(requests, [account])
+  await call('doudana_schedule', {
+    videoId,
+    hours: 30,
+    intervalMinutes: 120,
+    word: targetWords[0].word,
+    expectedPriceCents: 1250,
+    idempotencyKey: runId,
+  })
+  assert.deepEqual(requests, [account, submit])
+  assert.deepEqual(bodies, [{
+    route: submit,
+    body: { videoId, days: 1, hours: 6, intervalMinutes: 120, word: targetWords[0].word, expectedPriceCents: 1250 },
+  }])
+  assert.deepEqual(idempotencyKeys, [runId])
 })
 
 test('MCP repeated share submissions request fresh runs with distinct keys and retain the result format', async (t) => {
