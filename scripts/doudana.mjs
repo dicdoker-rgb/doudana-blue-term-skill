@@ -117,7 +117,7 @@ export async function apiRequest(cfg, method, path, body, extraHeaders = {}, sig
     method,
     headers: {
       Accept: 'application/json',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.4',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.5',
       Authorization: `Bearer ${cfg.apiKey}`,
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...extraHeaders,
@@ -754,7 +754,8 @@ export async function runAction(command, params = {}) {
   if (command === 'real-search-quote') {
     const videoId = resolveVideoRef(params.videoId)
     if (!videoId) throw new Error('请通过 --video-id 提供视频 UUID 或序号（如 #1）。')
-    const quantity = Number(params.quantity || 20)
+    const quantity = readInteger(params.quantity ?? 20, '真人搜次数')
+    if (quantity < 1) throw new Error('真人搜次数必须大于 0。')
     const quote = await apiRequest(cfg, 'GET', `real-search/videos/${encodeURIComponent(videoId)}`)
     const totalCents = quote.unitPrice != null ? quote.unitPrice * quantity : null
     const fmtYuan = (cents) => (cents == null ? null : `¥${(cents / 100).toFixed(2)}`)
@@ -775,8 +776,11 @@ export async function runAction(command, params = {}) {
     return {
       summaryMarkdown: renderQuoteMarkdown(payload),
       videoId,
+      targetWord: payload.targetWord,
+      unitPriceCents: payload.unitPriceCents,
       requestedQuantity: quantity,
       canAfford: payload.canAfford,
+      estimatedTotalCents: payload.estimatedTotalCents,
       estimatedTotalYuan: payload.estimatedTotalYuan,
     }
   }
@@ -784,22 +788,35 @@ export async function runAction(command, params = {}) {
   if (command === 'real-search-order') {
     if (params.confirm !== true && String(params.confirm) !== 'true') {
       throw new Error(
-        '安全拦截：真人搜下单会扣除账户余额，请先运行 real-search-quote 向用户确认数量与金额，获得明确同意后再添加 --confirm 参数执行。'
+        '真人搜下单会扣除账户余额。请先报价，确认目标词、数量和预计扣费，获得用户同意后再传 --confirm。'
       )
     }
     const videoId = resolveVideoRef(params.videoId)
-    const quantity = Number(params.quantity)
-    if (!videoId || !Number.isSafeInteger(quantity) || quantity < 1) {
+    const quantity = readInteger(params.quantity, '真人搜次数')
+    if (!videoId || quantity < 1) {
       throw new Error('请提供有效的 --video-id 与正整数 --quantity。')
     }
+    const target = params.targetWord
+    if (typeof target !== 'string' || !target.trim() || params.unitPriceCents === undefined) {
+      throw new Error('请先获取真人搜报价，提供用户已确认的单价和目标词。')
+    }
+    const unitPrice = readInteger(params.unitPriceCents, '已确认的真人搜单价（分）')
+    if (unitPrice < 1) throw new Error('真人搜单价必须大于 0 分。')
     const requestId = params.idempotencyKey || randomUUID()
-    return apiRequest(
-      cfg,
-      'POST',
-      'real-search/orders',
-      { videoId, quantity },
-      { 'Idempotency-Key': requestId }
-    )
+    try {
+      return await apiRequest(
+        cfg,
+        'POST',
+        'real-search/orders',
+        { videoId, quantity, unitPrice, target },
+        { 'Idempotency-Key': requestId }
+      )
+    } catch (error) {
+      if (error.status === 409 && /(?:单价|目标词)已变化/u.test(error.message)) {
+        throw Object.assign(new Error('真人搜单价或目标词已变化，请重新报价，并让用户确认新报价后再提交。'), { status: 409 })
+      }
+      throw error
+    }
   }
 
   throw new Error(`未知子命令: ${command}，运行 help 查看支持的命令。`)
@@ -826,7 +843,7 @@ async function cliMain() {
             'schedule [--url <链接>] [--video-id <#1|uuid>] --word <词>... [--days <天>] [--hours <小时>] [--interval 60] --expected-price-cents <分>',
             'schedule-toggle --id <scheduleId> --enabled <true|false>',
             'real-search-quote --video-id <#1|uuid> [--quantity 20]',
-            'real-search-order --video-id <#1|uuid> --quantity <N> --confirm',
+            'real-search-order --video-id <#1|uuid> --quantity <N> --unit-price-cents <分> --target-word <目标词> --confirm [--idempotency-key <UUID>]',
           ],
         },
         null,
@@ -862,6 +879,8 @@ async function cliMain() {
     id: flags.id ?? (command === 'schedule-toggle' ? positional[0] : undefined),
     enabled: flags.enabled,
     quantity: flags.quantity,
+    unitPriceCents: flags['unit-price-cents'],
+    targetWord: flags['target-word'],
     confirm: flags.confirm,
     idempotencyKey: flags['idempotency-key'],
     json: Boolean(flags.json),

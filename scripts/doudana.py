@@ -106,7 +106,7 @@ def api_request(cfg, method, path, body=None, extra_headers=None, timeout=30):
     headers = {
         "Accept": "application/json",
         "Authorization": f"Bearer {cfg['apiKey']}",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.4",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.5",
     }
     data = None
     if body is not None:
@@ -591,7 +591,7 @@ def main():
                 "schedule [--url <链接>] [--video-id <#1|uuid>] --word <词>... [--days <天>] [--hours <小时>] [--interval 60] --expected-price-cents <分>",
                 "schedule-toggle --id <scheduleId> --enabled <true|false>",
                 "real-search-quote --video-id <#1|uuid> [--quantity 20]",
-                "real-search-order --video-id <#1|uuid> --quantity <N> --confirm",
+                "real-search-order --video-id <#1|uuid> --quantity <N> --unit-price-cents <分> --target-word <目标词> --confirm [--idempotency-key <UUID>]",
             ],
         }, ensure_ascii=False, indent=2))
         return
@@ -768,7 +768,9 @@ def main():
         vid = resolve_video_ref(flags.get("video-id") or (pos[0] if pos else ""))
         if not vid:
             raise RuntimeError("请通过 --video-id 提供视频 UUID 或序号（如 #1）。")
-        qty = int(flags.get("quantity") or 20)
+        qty = read_int(flags.get("quantity", 20), "真人搜次数")
+        if qty < 1:
+            raise RuntimeError("真人搜次数必须大于 0。")
         quote = api_request(cfg, "GET", f"real-search/videos/{urllib.parse.quote(vid)}")
         unit = quote.get("unitPrice")
         total = unit * qty if unit is not None else None
@@ -792,21 +794,37 @@ def main():
             print(json.dumps({
                 "summaryMarkdown": render_quote_md(payload),
                 "videoId": vid,
+                "targetWord": payload["targetWord"],
+                "unitPriceCents": payload["unitPriceCents"],
                 "requestedQuantity": qty,
                 "canAfford": payload["canAfford"],
+                "estimatedTotalCents": payload["estimatedTotalCents"],
                 "estimatedTotalYuan": payload["estimatedTotalYuan"],
             }, ensure_ascii=False, indent=2))
         return
 
     if cmd == "real-search-order":
         if flags.get("confirm") not in (True, "true"):
-            raise RuntimeError("安全拦截：真人搜下单会扣除账户余额，请先运行 real-search-quote 向用户确认数量与金额，获得明确同意后再添加 --confirm 参数执行。")
+            raise RuntimeError("真人搜下单会扣除账户余额。请先报价，确认目标词、数量和预计扣费，获得用户同意后再传 --confirm。")
         vid = resolve_video_ref(flags.get("video-id") or (pos[0] if pos else ""))
-        qty = int(flags.get("quantity") or 0)
+        qty = read_int(flags.get("quantity", 0), "真人搜次数")
         if not vid or qty < 1:
             raise RuntimeError("请提供有效的 --video-id 与正整数 --quantity。")
+        target = flags.get("target-word")
+        if not isinstance(target, str) or not target.strip() or "unit-price-cents" not in flags:
+            raise RuntimeError("请先获取真人搜报价，提供用户已确认的单价和目标词。")
+        unit_price = read_int(flags["unit-price-cents"], "已确认的真人搜单价（分）")
+        if unit_price < 1:
+            raise RuntimeError("真人搜单价必须大于 0 分。")
         req_id = str(flags.get("idempotency-key") or uuid.uuid4())
-        print(json.dumps(api_request(cfg, "POST", "real-search/orders", {"videoId": vid, "quantity": qty}, {"Idempotency-Key": req_id}), ensure_ascii=False, indent=2))
+        payload = {"videoId": vid, "quantity": qty, "unitPrice": unit_price, "target": target}
+        try:
+            result = api_request(cfg, "POST", "real-search/orders", payload, {"Idempotency-Key": req_id})
+        except ApiResponseError as error:
+            if error.status == 409 and re.search(r"(?:单价|目标词)已变化", str(error)):
+                raise ApiResponseError("真人搜单价或目标词已变化，请重新报价，并让用户确认新报价后再提交。", 409) from error
+            raise
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return
 
     raise RuntimeError(f"未知子命令: {cmd}")

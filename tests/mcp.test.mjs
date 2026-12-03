@@ -600,3 +600,61 @@ test('MCP video detail expands a single existing result with a read request', as
   assert.ok(text.includes(captured.terms[1].word))
   assert.deepEqual(requests, [route])
 })
+
+test('CLI and MCP use the confirmed real-search quote for the submitted order', async (t) => {
+  const read = 'GET /real-search/videos/' + videoId
+  const submit = 'POST /real-search/orders'
+  const { call, cli, requests, bodies, idempotencyKeys } = await fixture(t, {
+    [read]: { unitPrice: 125, target: video.target, remaining: 100, balance: 5000 },
+    [submit]: { httpStatus: 201 },
+  })
+  const { structuredContent: quote } = await call('doudana_real_search_quote', {
+    videoId,
+    quantity: 4,
+  })
+  assert.equal(quote.unitPriceCents, 125)
+  assert.equal(quote.targetWord, video.target)
+  assert.equal(quote.estimatedTotalYuan, '¥5.00')
+  const cliQuote = await cli('real-search-quote', '--video-id', videoId, '--quantity', '4')
+  assert.equal(cliQuote.unitPriceCents, quote.unitPriceCents)
+  assert.equal(cliQuote.targetWord, quote.targetWord)
+  assert.deepEqual(requests, [read, read])
+
+  await call('doudana_real_search_order', {
+    videoId: quote.videoId,
+    quantity: quote.requestedQuantity,
+    unitPriceCents: quote.unitPriceCents,
+    targetWord: quote.targetWord,
+    confirm: true,
+    idempotencyKey: runId,
+  })
+  await cli(
+    'real-search-order', '--video-id', cliQuote.videoId, '--quantity', String(cliQuote.requestedQuantity),
+    '--unit-price-cents', String(cliQuote.unitPriceCents), '--target-word', cliQuote.targetWord,
+    '--confirm', '--idempotency-key', runId,
+  )
+  const order = { videoId, quantity: 4, unitPrice: 125, target: video.target }
+  assert.deepEqual(bodies, [{ route: submit, body: order }, { route: submit, body: order }])
+  assert.deepEqual(idempotencyKeys, [runId, runId])
+})
+
+test('real-search orders need consent and a complete quote and stop on stale prices or targets', async (t) => {
+  const submit = 'POST /real-search/orders'
+  const { call, requests } = await fixture(t, {
+    [submit]: [
+      { httpStatus: 409, detail: '单价已变化，请重新打开下单。' },
+      { httpStatus: 409, detail: '目标词已变化，请重新打开下单。' },
+      { httpStatus: 403, detail: '缺少真人搜下单权限。' },
+    ],
+  })
+  const order = { videoId, quantity: 4, unitPriceCents: 125, targetWord: video.target, confirm: true }
+  await assert.rejects(() => call('doudana_real_search_order', { ...order, confirm: false }), /用户同意/)
+  await assert.rejects(() => call('doudana_real_search_order', { ...order, unitPriceCents: undefined }), /确认的单价和目标词/)
+  await assert.rejects(() => call('doudana_real_search_order', { ...order, targetWord: undefined }), /确认的单价和目标词/)
+  assert.deepEqual(requests, [])
+
+  for (const reason of [/重新报价.*确认/, /重新报价.*确认/, /缺少真人搜下单权限/]) {
+    await assert.rejects(() => call('doudana_real_search_order', order), reason)
+  }
+  assert.deepEqual(requests, [submit, submit, submit])
+})

@@ -4,7 +4,7 @@ import { renderQueryMarkdown, runAction } from './doudana.mjs'
 
 const SERVER_INFO = {
   name: 'doudana-blue-term',
-  version: '1.1.4',
+  version: '1.1.5',
 }
 
 const BRAND_FIELDS = {
@@ -180,7 +180,8 @@ const TOOLS = [
   },
   {
     name: 'doudana_real_search_quote',
-    description: '获取指定视频真人搜补量报价与余额检查（只报价不扣费，下单前必须先调用本工具向用户确认）。',
+    description: '获取真人搜目标词、单价、预计扣费和账户余额。下单前先让用户确认报价。',
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       properties: {
@@ -192,15 +193,18 @@ const TOOLS = [
   },
   {
     name: 'doudana_real_search_order',
-    description: '提交真人搜补量订单并从账户余额扣费（严禁未经用户明确确认直接调用！必须传 confirm=true）。',
+    description: '按用户已确认的目标词、单价和数量提交真人搜订单并扣费。先调用报价工具，用户明确同意后传 confirm=true。',
     inputSchema: {
       type: 'object',
       properties: {
         videoId: { type: 'string', description: '视频 UUID 或关注列表序号（如 #1）' },
-        quantity: { type: 'integer', minimum: 1, description: '下单数量' },
+        quantity: { type: 'integer', minimum: 1, description: '用户确认的真人搜次数' },
+        unitPriceCents: { type: 'integer', minimum: 1, description: '用户确认的报价单价，单位为人民币分' },
+        targetWord: { type: 'string', minLength: 1, description: '用户确认的报价目标词' },
         confirm: { type: 'boolean', description: '必须由用户明确同意后再传 true' },
+        idempotencyKey: IDEMPOTENCY_KEY,
       },
-      required: ['videoId', 'quantity', 'confirm'],
+      required: ['videoId', 'quantity', 'unitPriceCents', 'targetWord', 'confirm'],
     },
   },
 ]
@@ -335,7 +339,10 @@ async function handleToolCall(name, args = {}, progressToken) {
       result = await runAction('real-search-order', {
         videoId: args.videoId,
         quantity: args.quantity,
+        unitPriceCents: args.unitPriceCents,
+        targetWord: args.targetWord,
         confirm: args.confirm,
+        idempotencyKey: args.idempotencyKey,
       })
       break
     default:
@@ -348,7 +355,11 @@ async function handleToolCall(name, args = {}, progressToken) {
       : result.summaryMarkdown
     : JSON.stringify(result, null, 2)
   let structuredContent
-  if (name === 'doudana_query_quote' || name === 'doudana_schedule_quote') {
+  if (
+    name === 'doudana_query_quote' ||
+    name === 'doudana_schedule_quote' ||
+    name === 'doudana_real_search_quote'
+  ) {
     const { summaryMarkdown: _summary, ...quote } = result
     structuredContent = quote
   }
