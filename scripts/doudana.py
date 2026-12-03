@@ -90,13 +90,8 @@ def api_request(cfg, method, path, body=None, extra_headers=None):
         raise RuntimeError(detail) from None
 
 
-def escape_cell(text):
-    return re.sub(r"\s+", " ", str(text if text is not None else "—").replace("|", "｜").replace("`", "'")).strip()
-
-
-def clean_title(text, max_len=26):
-    s = escape_cell(text)
-    return (s[: max_len - 1] + "…") if len(s) > max_len else s
+def clean_inline(text):
+    return re.sub(r"\s+", " ", str(text if text is not None else "—").replace("`", "'")).strip()
 
 
 def pct_text(part, total):
@@ -106,45 +101,63 @@ def pct_text(part, total):
     return f"{int(val)}%" if val == int(val) else f"{val:.1f}%"
 
 
-def fmt_eng(eng):
+def fmt_eng_line(eng):
     if not eng:
-        return "—"
-    return f"👍{eng.get('likes', '0')} · 💬{eng.get('comments', '0')} · ⭐{eng.get('favorites', '0')} · ↗️{eng.get('shares', '0')}"
+        return "- **互动数据**：暂无"
+    return (
+        f"- **互动数据**：👍 点赞 `{eng.get('likes', '0')}` · "
+        f"💬 评论 `{eng.get('comments', '0')}` · "
+        f"⭐ 收藏 `{eng.get('favorites', '0')}` · "
+        f"↗️ 分享 `{eng.get('shares', '0')}`"
+    )
 
 
-def status_badge(item):
-    if item.get("checking"):
+def status_text(checking, rate, fallback):
+    if checking:
         return "⏳ 采集中"
-    rate = item.get("hitRatePercent")
     if rate is None:
-        return f"⚪ {item.get('status') or '待查'}"
+        return f"⚪ {fallback or '待查'}"
     if rate >= 80:
-        return "🟢 稳定"
+        return f"🟢 稳定命中（**{rate}%**）"
     if rate > 0:
-        return "🟡 波动"
-    return "🔴 掉词"
+        return f"🟡 波动命中（**{rate}%**）"
+    return "🔴 掉词未命中（**0%**）"
 
 
-def extract_term_entries(dist):
+def extract_term_ratios(dist):
     if not dist or not dist.get("sampleCount") or dist["sampleCount"] <= 0:
         return []
     total = dist["sampleCount"]
-    entries = [
-        {
-            "word": t["word"],
-            "ratio": pct_text(t["count"], total),
-            "label": f"{escape_cell(t['word'])} **{pct_text(t['count'], total)}**",
-        }
+    res = [
+        {"word": t["word"], "ratio": pct_text(t["count"], total), "isAbsent": False}
         for t in (dist.get("terms") or [])
     ]
     if dist.get("absentCount", 0) > 0:
-        r = pct_text(dist["absentCount"], total)
-        entries.append({"word": "未出蓝词", "ratio": r, "label": f"未出蓝词 **{r}**"})
-    return entries
+        res.append({"word": "未出蓝词", "ratio": pct_text(dist["absentCount"], total), "isAbsent": True})
+    return res
+
+
+def render_single_block(index, title, author, url, target, checking, rate, fallback, engagement, term_ratios):
+    prefix = f"#{index} " if index is not None else ""
+    author_part = f"@{clean_inline(author)} · " if author else ""
+    link_part = f"[查看作品]({url})" if url else ""
+    meta_paren = f"（{author_part}{link_part}）" if (author_part or link_part) else ""
+    line1 = f"**{prefix}《{clean_inline(title)}》**{meta_paren} ｜ **目标词**：`{clean_inline(target or '未设')}` ｜ **状态**：{status_text(checking, rate, fallback)}"
+    line2 = fmt_eng_line(engagement)
+    if term_ratios:
+        term_lines = [
+            f"- **未出蓝词** —— **{item['ratio']}**"
+            if item["isAbsent"]
+            else f"- **出词 {idx + 1}**：`{clean_inline(item['word'])}` —— **{item['ratio']}**"
+            for idx, item in enumerate(term_ratios)
+        ]
+    else:
+        term_lines = ["- **出词情况**：暂无出词记录"]
+    return "\n".join([line1, line2, *term_lines])
 
 
 def sanitize_video(it):
-    entries = extract_term_entries(it.get("distribution"))
+    entries = extract_term_ratios(it.get("distribution"))
     return {
         "id": it.get("id"),
         "title": it.get("title"),
@@ -163,37 +176,34 @@ def sanitize_video(it):
 
 def render_videos_md(res):
     items = res.get("items") or []
-    all_entries = [extract_term_entries(x.get("distribution")) for x in items]
-    col_count = max([1] + [len(e) for e in all_entries])
     stable = sum(1 for x in items if not x.get("checking") and x.get("hitRatePercent") is not None and x["hitRatePercent"] >= 80)
     warning = sum(1 for x in items if not x.get("checking") and x.get("hitRatePercent") is not None and 0 < x["hitRatePercent"] < 80)
     dropped = sum(1 for x in items if not x.get("checking") and x.get("hitRatePercent") == 0)
     pending = len(items) - stable - warning - dropped
-
-    term_headers = " | ".join(f"置顶出词 {i + 1}" for i in range(col_count))
-    term_aligns = " | ".join(":---" for _ in range(col_count))
-
     header = (
-        f"> **关注视频**：当前页 **{len(items)}** 条（总计 {res.get('total', len(items))} 条） ｜ "
-        f"🟢 **稳定**：{stable} 条 ｜ 🟡 **波动**：{warning} 条 ｜ 🔴 **掉词**：{dropped} 条"
-        + (f" ｜ ⏳ **待查/采集中**：{pending} 条" if pending else "")
+        f"### 📊 关注视频蓝词播报（当前页 {len(items)} 条 / 总计 {res.get('total', len(items))} 条 ｜ "
+        f"🟢 稳定 {stable} · 🟡 波动 {warning} · 🔴 掉词 {dropped}"
+        + (f" · ⏳ 待查 {pending}" if pending else "")
+        + "）"
     )
-    lines = [
-        "### 📊 抖达那蓝词监控巡检总览",
-        header,
-        "",
-        f"| # | 状态 | 视频标题 / 作者 | 目标蓝词 | 目标词占比 | {term_headers} | 互动 (赞/评/藏/转) |",
-        f"| :-: | :-: | :--- | :--- | :-: | {term_aligns} | :--- |",
-    ]
-    for idx, it in enumerate(items):
-        entries = all_entries[idx]
-        rate_str = f"**{it['hitRatePercent']}%**" if it.get("hitRatePercent") is not None else "—"
-        cols = " | ".join(entries[c]["label"] if c < len(entries) else "—" for c in range(col_count))
-        title_cell = f"**{clean_title(it.get('title'))}** · @{escape_cell(it.get('author'))} · [作品]({it.get('url')})"
-        lines.append(
-            f"| {idx + 1} | {status_badge(it)} | {title_cell} | `{escape_cell(it.get('target') or '未设')}` | {rate_str} | {cols} | {fmt_eng(it.get('engagement'))} |"
+    if not items:
+        return f"{header}\n\n当前暂无关注的监控视频。"
+    blocks = [
+        render_single_block(
+            idx + 1,
+            it.get("title"),
+            it.get("author"),
+            it.get("url"),
+            it.get("target"),
+            it.get("checking"),
+            it.get("hitRatePercent"),
+            it.get("status"),
+            it.get("engagement"),
+            extract_term_ratios(it.get("distribution")),
         )
-    return "\n".join(lines)
+        for idx, it in enumerate(items)
+    ]
+    return f"{header}\n\n---\n\n" + "\n\n---\n\n".join(blocks)
 
 
 def render_query_md(res):
@@ -204,52 +214,29 @@ def render_query_md(res):
         if result and result.get("sampleCount", 0) > 0
         else None
     )
-    if res.get("checking"):
-        badge = "⏳ 采集中"
-    elif rate is None:
-        badge = f"⚪ {run.get('status') or '等待结果'}"
-    elif rate >= 80:
-        badge = "🟢 稳定命中"
-    elif rate > 0:
-        badge = "🟡 波动命中"
-    else:
-        badge = "🔴 未命中/掉词"
-
-    author_str = f"（@{escape_cell(res.get('author'))}）" if res.get("author") else ""
-    lines = [
-        "### 🎯 抖音评论区置顶蓝词 · 核验报告",
-        "",
-        f"- **作品标题**：{escape_cell(res.get('title'))}{author_str} · [查看作品]({res.get('url')})",
-        f"- **目标蓝词**：`{escape_cell(run.get('target') or '—')}`",
-        f"- **核验结论**：{badge} · 目标词展现占比 **{rate}%**" if rate is not None else f"- **核验状态**：{badge}",
-    ]
-    if result and result.get("engagement"):
-        lines.append(f"- **实时互动**：{fmt_eng(result['engagement'])}")
-    entries = extract_term_entries(result)
-    if entries:
-        lines.extend([
-            "",
-            "| 排名 | 评论区顶部「大家都在搜」实际出词 | 展现占比 |",
-            "| :-: | :--- | :-: |",
-        ])
-        for i, e in enumerate(entries, 1):
-            rank = "—" if e["word"] == "未出蓝词" else str(i)
-            lines.append(f"| {rank} | **{escape_cell(e['word'])}** | **{e['ratio']}** |")
-    return "\n".join(lines)
+    block = render_single_block(
+        None,
+        res.get("title"),
+        res.get("author"),
+        res.get("url"),
+        run.get("target"),
+        res.get("checking"),
+        rate,
+        run.get("status"),
+        result.get("engagement") if result else None,
+        extract_term_ratios(result),
+    )
+    return f"### 🎯 抖音评论区置顶蓝词 · 核验播报\n\n{block}"
 
 
 def render_quote_md(q):
     afford = "✅ 余额充足" if q.get("canAfford") else "❌ 余额不足，请先前往网页端充值"
     return "\n".join([
         "### 🧾 真人搜补量 · 下单前确认单",
-        "",
-        "| 项目 | 详情 |",
-        "| :--- | :--- |",
-        f"| **搜索目标词** | `{q.get('targetWord') or '未设置'}` |",
-        f"| **真人搜单价** | `{q.get('unitPriceYuan') or '—'}` / 次 |",
-        f"| **拟下单数量** | **{q['requestedQuantity']} 次**（剩余可下额度：{q.get('remainingQuota', '—')} 次） |",
-        f"| **预计扣费合计** | **{q.get('estimatedTotalYuan') or '—'}** |",
-        f"| **当前账户余额** | `{q.get('currentBalanceYuan') or '—'}`（{afford}） |",
+        f"- **搜索目标词**：`{q.get('targetWord') or '未设置'}`",
+        f"- **单价与数量**：`{q.get('unitPriceYuan') or '—'}` / 次 × **{q['requestedQuantity']} 次**（该作品剩余可下额度：{q.get('remainingQuota', '—')} 次）",
+        f"- **预计扣费合计**：**{q.get('estimatedTotalYuan') or '—'}**",
+        f"- **当前账户余额**：`{q.get('currentBalanceYuan') or '—'}`（{afford}）",
         "",
         f"> ⚠️ **请回复「确认下单」**，我将立即为您提交这笔 **{q.get('estimatedTotalYuan') or ''}** 的真人搜订单；未回复确认前不会扣费。",
     ])
@@ -257,7 +244,7 @@ def render_quote_md(q):
 
 def strip_raw_counts(q):
     dist = (q.get("run") or {}).get("result")
-    entries = extract_term_entries(dist)
+    entries = extract_term_ratios(dist)
     target_ratio = pct_text(dist["correctCount"], dist["sampleCount"]) if dist and dist.get("sampleCount", 0) > 0 else None
     return {
         "summaryMarkdown": render_query_md(q),

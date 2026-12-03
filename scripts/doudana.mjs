@@ -86,13 +86,8 @@ async function apiRequest(cfg, method, path, body, extraHeaders = {}) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-function escapeCell(text) {
-  return String(text ?? '—').replace(/\|/g, '｜').replace(/`/g, "'").replace(/\s+/g, ' ').trim()
-}
-
-function cleanTitle(text, maxLen = 26) {
-  const normalized = escapeCell(text)
-  return normalized.length > maxLen ? normalized.slice(0, maxLen - 1) + '…' : normalized
+function cleanInline(text) {
+  return String(text ?? '—').replace(/`/g, "'").replace(/\s+/g, ' ').trim()
 }
 
 function pctText(part, total) {
@@ -101,41 +96,56 @@ function pctText(part, total) {
   return Number.isInteger(val) ? `${val}%` : `${val.toFixed(1)}%`
 }
 
-function formatEngagement(eng) {
-  if (!eng) return '—'
-  return `👍${eng.likes ?? '0'} · 💬${eng.comments ?? '0'} · ⭐${eng.favorites ?? '0'} · ↗️${eng.shares ?? '0'}`
+function formatEngagementLine(eng) {
+  if (!eng) return '- **互动数据**：暂无'
+  return `- **互动数据**：👍 点赞 \`${eng.likes ?? '0'}\` · 💬 评论 \`${eng.comments ?? '0'}\` · ⭐ 收藏 \`${eng.favorites ?? '0'}\` · ↗️ 分享 \`${eng.shares ?? '0'}\``
 }
 
-function statusBadge(item) {
-  if (item.checking) return '⏳ 采集中'
-  const rate = item.hitRatePercent
-  if (rate == null) return `⚪ ${item.status || '待查'}`
-  if (rate >= 80) return '🟢 稳定'
-  if (rate > 0) return '🟡 波动'
-  return '🔴 掉词'
+function statusText(checking, rate, fallbackStatus) {
+  if (checking) return '⏳ 采集中'
+  if (rate == null) return `⚪ ${fallbackStatus || '待查'}`
+  if (rate >= 80) return `🟢 稳定命中（**${rate}%**）`
+  if (rate > 0) return `🟡 波动命中（**${rate}%**）`
+  return '🔴 掉词未命中（**0%**）'
 }
 
-function extractTermEntries(dist) {
+function extractTermRatios(dist) {
   if (!dist || !dist.sampleCount || dist.sampleCount <= 0) return []
   const total = dist.sampleCount
-  const entries = (dist.terms || []).map((t) => ({
+  const list = (dist.terms || []).map((t) => ({
     word: t.word,
     ratio: pctText(t.count, total),
-    label: `${escapeCell(t.word)} **${pctText(t.count, total)}**`,
+    isAbsent: false,
   }))
   if (dist.absentCount > 0) {
-    entries.push({
+    list.push({
       word: '未出蓝词',
       ratio: pctText(dist.absentCount, total),
-      label: `未出蓝词 **${pctText(dist.absentCount, total)}**`,
+      isAbsent: true,
     })
   }
-  return entries
+  return list
+}
+
+function renderSingleVideoBlock({ index, title, author, url, target, checking, rate, fallbackStatus, engagement, termRatios }) {
+  const prefix = index != null ? `#${index} ` : ''
+  const authorPart = author ? `@${cleanInline(author)} · ` : ''
+  const linkPart = url ? `[查看作品](${url})` : ''
+  const metaParen = authorPart || linkPart ? `（${authorPart}${linkPart}）` : ''
+  const line1 = `**${prefix}《${cleanInline(title)}》**${metaParen} ｜ **目标词**：\`${cleanInline(target || '未设')}\` ｜ **状态**：${statusText(checking, rate, fallbackStatus)}`
+  const line2 = formatEngagementLine(engagement)
+  const termLines = termRatios.length
+    ? termRatios.map((item, idx) =>
+        item.isAbsent
+          ? `- **未出蓝词** —— **${item.ratio}**`
+          : `- **出词 ${idx + 1}**：\`${cleanInline(item.word)}\` —— **${item.ratio}**`
+      )
+    : ['- **出词情况**：暂无出词记录']
+  return [line1, line2, ...termLines].join('\n')
 }
 
 function sanitizeVideoForAgent(it) {
-  const dist = it.distribution
-  const termRatios = extractTermEntries(dist).map(({ word, ratio }) => ({ word, ratio }))
+  const termRatios = extractTermRatios(it.distribution).map(({ word, ratio }) => ({ word, ratio }))
   return {
     id: it.id,
     title: it.title,
@@ -158,11 +168,6 @@ function renderVideosMarkdown(res) {
   let warning = 0
   let dropped = 0
   let pending = 0
-  const allEntries = items.map((it) => extractTermEntries(it.distribution))
-  let colCount = 1
-  for (const entries of allEntries) {
-    if (entries.length > colCount) colCount = entries.length
-  }
   for (const it of items) {
     if (it.checking || it.hitRatePercent == null) pending += 1
     else if (it.hitRatePercent >= 80) stable += 1
@@ -170,28 +175,30 @@ function renderVideosMarkdown(res) {
     else dropped += 1
   }
 
-  const termHeaders = Array.from({ length: colCount }, (_, i) => `置顶出词 ${i + 1}`)
-  const termAligns = Array.from({ length: colCount }, () => ':---')
+  const summaryHeader =
+    `### 📊 关注视频蓝词播报（当前页 ${items.length} 条 / 总计 ${res.total ?? items.length} 条 ｜ 🟢 稳定 ${stable} · 🟡 波动 ${warning} · 🔴 掉词 ${dropped}` +
+    (pending ? ` · ⏳ 待查 ${pending}` : '') +
+    '）'
 
-  const lines = [
-    '### 📊 抖达那蓝词监控巡检总览',
-    `> **关注视频**：当前页 **${items.length}** 条（总计 ${res.total ?? items.length} 条） ｜ 🟢 **稳定**：${stable} 条 ｜ 🟡 **波动**：${warning} 条 ｜ 🔴 **掉词**：${dropped} 条` +
-      (pending ? ` ｜ ⏳ **待查/采集中**：${pending} 条` : ''),
-    '',
-    `| # | 状态 | 视频标题 / 作者 | 目标蓝词 | 目标词占比 | ${termHeaders.join(' | ')} | 互动 (赞/评/藏/转) |`,
-    `| :-: | :-: | :--- | :--- | :-: | ${termAligns.join(' | ')} | :--- |`,
-  ]
+  const blocks = items.map((it, idx) =>
+    renderSingleVideoBlock({
+      index: idx + 1,
+      title: it.title,
+      author: it.author,
+      url: it.url,
+      target: it.target,
+      checking: it.checking,
+      rate: it.hitRatePercent,
+      fallbackStatus: it.status,
+      engagement: it.engagement,
+      termRatios: extractTermRatios(it.distribution),
+    })
+  )
 
-  items.forEach((it, idx) => {
-    const entries = allEntries[idx]
-    const rateStr = it.hitRatePercent != null ? `**${it.hitRatePercent}%**` : '—'
-    const cols = Array.from({ length: colCount }, (_, c) => entries[c]?.label || '—')
-    const titleCell = `**${cleanTitle(it.title)}** · @${escapeCell(it.author)} · [作品](${it.url})`
-    lines.push(
-      `| ${idx + 1} | ${statusBadge(it)} | ${titleCell} | \`${escapeCell(it.target || '未设')}\` | ${rateStr} | ${cols.join(' | ')} | ${formatEngagement(it.engagement)} |`
-    )
-  })
-  return lines.join('\n')
+  if (!blocks.length) {
+    return `${summaryHeader}\n\n当前暂无关注的监控视频。`
+  }
+  return `${summaryHeader}\n\n---\n\n${blocks.join('\n\n---\n\n')}`
 }
 
 function renderQueryMarkdown(res) {
@@ -201,52 +208,29 @@ function renderQueryMarkdown(res) {
     result && result.sampleCount > 0
       ? Math.round((result.correctCount / result.sampleCount) * 1000) / 10
       : null
-  const badge = res.checking
-    ? '⏳ 采集中'
-    : rate == null
-      ? `⚪ ${run?.status || '等待结果'}`
-      : rate >= 80
-        ? '🟢 稳定命中'
-        : rate > 0
-          ? '🟡 波动命中'
-          : '🔴 未命中/掉词'
-  const lines = [
-    '### 🎯 抖音评论区置顶蓝词 · 核验报告',
-    '',
-    `- **作品标题**：${escapeCell(res.title)}${res.author ? `（@${escapeCell(res.author)}）` : ''} · [查看作品](${res.url})`,
-    `- **目标蓝词**：\`${escapeCell(run?.target || '—')}\``,
-    rate != null
-      ? `- **核验结论**：${badge} · 目标词展现占比 **${rate}%**`
-      : `- **核验状态**：${badge}`,
-    result?.engagement ? `- **实时互动**：${formatEngagement(result.engagement)}` : null,
-  ].filter(Boolean)
-
-  const entries = extractTermEntries(result)
-  if (entries.length) {
-    lines.push(
-      '',
-      '| 排名 | 评论区顶部「大家都在搜」实际出词 | 展现占比 |',
-      '| :-: | :--- | :-: |'
-    )
-    entries.forEach((e, i) => {
-      lines.push(`| ${e.word === '未出蓝词' ? '—' : i + 1} | **${escapeCell(e.word)}** | **${e.ratio}** |`)
-    })
-  }
-  return lines.join('\n')
+  const block = renderSingleVideoBlock({
+    index: null,
+    title: res.title,
+    author: res.author,
+    url: res.url,
+    target: run?.target,
+    checking: res.checking,
+    rate,
+    fallbackStatus: run?.status,
+    engagement: result?.engagement,
+    termRatios: extractTermRatios(result),
+  })
+  return `### 🎯 抖音评论区置顶蓝词 · 核验播报\n\n${block}`
 }
 
 function renderQuoteMarkdown(q) {
   const affordText = q.canAfford ? '✅ 余额充足' : '❌ 余额不足，请先前往网页端充值'
   return [
     '### 🧾 真人搜补量 · 下单前确认单',
-    '',
-    '| 项目 | 详情 |',
-    '| :--- | :--- |',
-    `| **搜索目标词** | \`${q.targetWord || '未设置'}\` |`,
-    `| **真人搜单价** | \`${q.unitPriceYuan || '—'}\` / 次 |`,
-    `| **拟下单数量** | **${q.requestedQuantity} 次**（剩余可下额度：${q.remainingQuota ?? '—'} 次） |`,
-    `| **预计扣费合计** | **${q.estimatedTotalYuan || '—'}** |`,
-    `| **当前账户余额** | \`${q.currentBalanceYuan || '—'}\`（${affordText}） |`,
+    `- **搜索目标词**：\`${q.targetWord || '未设置'}\``,
+    `- **单价与数量**：\`${q.unitPriceYuan || '—'}\` / 次 × **${q.requestedQuantity} 次**（该作品剩余可下额度：${q.remainingQuota ?? '—'} 次）`,
+    `- **预计扣费合计**：**${q.estimatedTotalYuan || '—'}**`,
+    `- **当前账户余额**：\`${q.currentBalanceYuan || '—'}\`（${affordText}）`,
     '',
     `> ⚠️ **请回复「确认下单」**，我将立即为您提交这笔 **${q.estimatedTotalYuan || ''}** 的真人搜订单；未回复确认前不会扣费。`,
   ].join('\n')
@@ -366,7 +350,7 @@ async function main() {
 
     const stripRawCounts = (q) => {
       const dist = q.run?.result
-      const termRatios = extractTermEntries(dist).map(({ word, ratio }) => ({ word, ratio }))
+      const termRatios = extractTermRatios(dist).map(({ word, ratio }) => ({ word, ratio }))
       const targetHitRatio =
         dist && dist.sampleCount > 0 ? pctText(dist.correctCount, dist.sampleCount) : null
       return {
