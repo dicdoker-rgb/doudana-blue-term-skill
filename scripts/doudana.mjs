@@ -90,15 +90,15 @@ function escapeCell(text) {
   return String(text ?? '—').replace(/\|/g, '｜').replace(/`/g, "'").replace(/\s+/g, ' ').trim()
 }
 
-function cleanCell(text, maxLen = 28) {
+function cleanTitle(text, maxLen = 26) {
   const normalized = escapeCell(text)
   return normalized.length > maxLen ? normalized.slice(0, maxLen - 1) + '…' : normalized
 }
 
-function progressBar(percent) {
-  if (percent == null || Number.isNaN(percent)) return '░░░░░░░░░░'
-  const filled = Math.max(0, Math.min(10, Math.round(percent / 10)))
-  return '█'.repeat(filled) + '░'.repeat(10 - filled)
+function pctText(part, total) {
+  if (!total || total <= 0) return '0%'
+  const val = Math.round((part / total) * 1000) / 10
+  return Number.isInteger(val) ? `${val}%` : `${val.toFixed(1)}%`
 }
 
 function formatEngagement(eng) {
@@ -109,10 +109,47 @@ function formatEngagement(eng) {
 function statusBadge(item) {
   if (item.checking) return '⏳ 采集中'
   const rate = item.hitRatePercent
-  if (rate == null) return `⚪ ${item.status || '待采集'}`
+  if (rate == null) return `⚪ ${item.status || '待查'}`
   if (rate >= 80) return '🟢 稳定'
   if (rate > 0) return '🟡 波动'
   return '🔴 掉词'
+}
+
+function extractTermEntries(dist) {
+  if (!dist || !dist.sampleCount || dist.sampleCount <= 0) return []
+  const total = dist.sampleCount
+  const entries = (dist.terms || []).map((t) => ({
+    word: t.word,
+    ratio: pctText(t.count, total),
+    label: `${escapeCell(t.word)} **${pctText(t.count, total)}**`,
+  }))
+  if (dist.absentCount > 0) {
+    entries.push({
+      word: '未出蓝词',
+      ratio: pctText(dist.absentCount, total),
+      label: `未出蓝词 **${pctText(dist.absentCount, total)}**`,
+    })
+  }
+  return entries
+}
+
+function sanitizeVideoForAgent(it) {
+  const dist = it.distribution
+  const termRatios = extractTermEntries(dist).map(({ word, ratio }) => ({ word, ratio }))
+  return {
+    id: it.id,
+    title: it.title,
+    author: it.author,
+    url: it.url,
+    target: it.target,
+    status: it.status,
+    checking: it.checking,
+    targetHitRatio: it.hitRatePercent != null ? `${it.hitRatePercent}%` : null,
+    hitRatePercent: it.hitRatePercent,
+    termRatios,
+    engagement: it.engagement,
+    lastCheckedAt: it.lastCheckedAt,
+  }
 }
 
 function renderVideosMarkdown(res) {
@@ -121,37 +158,37 @@ function renderVideosMarkdown(res) {
   let warning = 0
   let dropped = 0
   let pending = 0
+  const allEntries = items.map((it) => extractTermEntries(it.distribution))
+  let colCount = 1
+  for (const entries of allEntries) {
+    if (entries.length > colCount) colCount = entries.length
+  }
   for (const it of items) {
     if (it.checking || it.hitRatePercent == null) pending += 1
     else if (it.hitRatePercent >= 80) stable += 1
     else if (it.hitRatePercent > 0) warning += 1
     else dropped += 1
   }
+
+  const termHeaders = Array.from({ length: colCount }, (_, i) => `置顶出词 ${i + 1}`)
+  const termAligns = Array.from({ length: colCount }, () => ':---')
+
   const lines = [
     '### 📊 抖达那蓝词监控巡检总览',
-    `> **当前页视频**：共 **${items.length}** 条（总计 ${res.total ?? items.length} 条） ｜ 🟢 **稳定命中**：${stable} 条 ｜ 🟡 **波动预警**：${warning} 条 ｜ 🔴 **掉词未出**：${dropped} 条` +
-      (pending ? ` ｜ ⏳ **待采/采集中**：${pending} 条` : ''),
+    `> **关注视频**：当前页 **${items.length}** 条（总计 ${res.total ?? items.length} 条） ｜ 🟢 **稳定**：${stable} 条 ｜ 🟡 **波动**：${warning} 条 ｜ 🔴 **掉词**：${dropped} 条` +
+      (pending ? ` ｜ ⏳ **待查/采集中**：${pending} 条` : ''),
     '',
-    '| # | 状态 | 视频标题 / 作者 | 目标蓝词 | 20次真机命中率 | 实际评论区置顶出词（完整全量） | 互动数据 (赞/评/藏/转) |',
-    '| :-: | :--- | :--- | :--- | :--- | :--- | :--- |',
+    `| # | 状态 | 视频标题 / 作者 | 目标蓝词 | 目标词占比 | ${termHeaders.join(' | ')} | 互动 (赞/评/藏/转) |`,
+    `| :-: | :-: | :--- | :--- | :-: | ${termAligns.join(' | ')} | :--- |`,
   ]
+
   items.forEach((it, idx) => {
-    const dist = it.distribution
-    const rateStr =
-      dist && dist.sampleCount > 0
-        ? `\`${progressBar(it.hitRatePercent)}\` **${it.hitRatePercent}%** (${dist.correctCount}/${dist.sampleCount})`
-        : '—'
-    const termLines =
-      dist && Array.isArray(dist.terms) && dist.terms.length
-        ? dist.terms.map((t) => `\`${escapeCell(t.word)}\` (${t.count})`)
-        : []
-    if (dist && dist.absentCount > 0) {
-      termLines.push(`未出蓝词 (${dist.absentCount})`)
-    }
-    const actualTerms = termLines.length ? termLines.join('<br>') : '—'
-    const titleCell = `**${cleanCell(it.title, 26)}**<br>@${escapeCell(it.author)} · [查看作品](${it.url})`
+    const entries = allEntries[idx]
+    const rateStr = it.hitRatePercent != null ? `**${it.hitRatePercent}%**` : '—'
+    const cols = Array.from({ length: colCount }, (_, c) => entries[c]?.label || '—')
+    const titleCell = `**${cleanTitle(it.title)}** · @${escapeCell(it.author)} · [作品](${it.url})`
     lines.push(
-      `| ${idx + 1} | ${statusBadge(it)} | ${titleCell} | \`${escapeCell(it.target || '未设')}\` | ${rateStr} | ${actualTerms} | ${formatEngagement(it.engagement)} |`
+      `| ${idx + 1} | ${statusBadge(it)} | ${titleCell} | \`${escapeCell(it.target || '未设')}\` | ${rateStr} | ${cols.join(' | ')} | ${formatEngagement(it.engagement)} |`
     )
   })
   return lines.join('\n')
@@ -174,31 +211,26 @@ function renderQueryMarkdown(res) {
           ? '🟡 波动命中'
           : '🔴 未命中/掉词'
   const lines = [
-    '### 🎯 抖音评论区置顶蓝词 · 真机核验报告',
+    '### 🎯 抖音评论区置顶蓝词 · 核验报告',
     '',
-    `- **作品标题**：${cleanCell(res.title, 40)}${res.author ? `（@${cleanCell(res.author, 16)}）` : ''}`,
-    `- **作品链接**：${res.url}`,
-    `- **目标蓝词**：\`${run?.target || '—'}\``,
-    result
-      ? `- **核验结果**：${badge} · \`${progressBar(rate)}\` **${rate}%**（有效采样 ${result.sampleCount} 次，命中 ${result.correctCount} 次，未出词 ${result.absentCount} 次）`
+    `- **作品标题**：${escapeCell(res.title)}${res.author ? `（@${escapeCell(res.author)}）` : ''} · [查看作品](${res.url})`,
+    `- **目标蓝词**：\`${escapeCell(run?.target || '—')}\``,
+    rate != null
+      ? `- **核验结论**：${badge} · 目标词展现占比 **${rate}%**`
       : `- **核验状态**：${badge}`,
     result?.engagement ? `- **实时互动**：${formatEngagement(result.engagement)}` : null,
   ].filter(Boolean)
 
-  if (result?.terms?.length) {
+  const entries = extractTermEntries(result)
+  if (entries.length) {
     lines.push(
       '',
-      '| 排名 | 评论区顶部「大家都在搜」实际出词 | 命中设备数 | 展现占比 |',
-      '| :-: | :--- | :-: | :-: |'
+      '| 排名 | 评论区顶部「大家都在搜」实际出词 | 展现占比 |',
+      '| :-: | :--- | :-: |'
     )
-    result.terms.forEach((t, i) => {
-      const pct = Math.round((t.count / result.sampleCount) * 100)
-      lines.push(`| ${i + 1} | **${escapeCell(t.word)}** | ${t.count} / ${result.sampleCount} | ${pct}% |`)
+    entries.forEach((e, i) => {
+      lines.push(`| ${e.word === '未出蓝词' ? '—' : i + 1} | **${escapeCell(e.word)}** | **${e.ratio}** |`)
     })
-    if (result.absentCount > 0) {
-      const absentPct = Math.round((result.absentCount / result.sampleCount) * 100)
-      lines.push(`| — | 未出蓝词 | ${result.absentCount} / ${result.sampleCount} | ${absentPct}% |`)
-    }
   }
   return lines.join('\n')
 }
@@ -210,7 +242,6 @@ function renderQuoteMarkdown(q) {
     '',
     '| 项目 | 详情 |',
     '| :--- | :--- |',
-    `| **视频编号** | \`${q.videoId}\` |`,
     `| **搜索目标词** | \`${q.targetWord || '未设置'}\` |`,
     `| **真人搜单价** | \`${q.unitPriceYuan || '—'}\` / 次 |`,
     `| **拟下单数量** | **${q.requestedQuantity} 次**（剩余可下额度：${q.remainingQuota ?? '—'} 次） |`,
@@ -300,7 +331,10 @@ async function main() {
       JSON.stringify(
         {
           summaryMarkdown: renderVideosMarkdown(res),
-          ...res,
+          total: res.total,
+          page: res.page,
+          pageCount: res.pageCount,
+          items: (res.items || []).map(sanitizeVideoForAgent),
         },
         null,
         2
@@ -330,17 +364,29 @@ async function main() {
       'Idempotency-Key': requestId,
     })
 
+    const stripRawCounts = (q) => {
+      const dist = q.run?.result
+      const termRatios = extractTermEntries(dist).map(({ word, ratio }) => ({ word, ratio }))
+      const targetHitRatio =
+        dist && dist.sampleCount > 0 ? pctText(dist.correctCount, dist.sampleCount) : null
+      return {
+        summaryMarkdown: renderQueryMarkdown(q),
+        id: q.id,
+        videoId: q.videoId,
+        title: q.title,
+        author: q.author,
+        url: q.url,
+        checking: q.checking,
+        target: q.run?.target ?? null,
+        status: q.run?.status ?? null,
+        targetHitRatio,
+        termRatios,
+        engagement: dist?.engagement ?? null,
+      }
+    }
+
     if (!flags.wait) {
-      console.log(
-        JSON.stringify(
-          {
-            summaryMarkdown: renderQueryMarkdown({ ...submitted, checking: true }),
-            ...submitted,
-          },
-          null,
-          2
-        )
-      )
+      console.log(JSON.stringify(stripRawCounts({ ...submitted, checking: true }), null, 2))
       return
     }
 
@@ -356,16 +402,7 @@ async function main() {
       )
       if (!latest.checking) break
     }
-    console.log(
-      JSON.stringify(
-        {
-          summaryMarkdown: renderQueryMarkdown(latest),
-          ...latest,
-        },
-        null,
-        2
-      )
-    )
+    console.log(JSON.stringify(stripRawCounts(latest), null, 2))
     return
   }
 
