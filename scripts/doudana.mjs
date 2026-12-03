@@ -69,6 +69,7 @@ async function apiRequest(cfg, method, path, body, extraHeaders = {}) {
     method,
     headers: {
       Accept: 'application/json',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.0',
       Authorization: `Bearer ${cfg.apiKey}`,
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...extraHeaders,

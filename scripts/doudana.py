@@ -68,7 +68,7 @@ def api_request(cfg, method, path, body=None, extra_headers=None):
     headers = {
         "Accept": "application/json",
         "Authorization": f"Bearer {cfg['apiKey']}",
-        "User-Agent": "doudana-blue-term-skill/1.0",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.0",
     }
     data = None
     if body is not None:
