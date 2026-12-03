@@ -86,6 +86,134 @@ async function apiRequest(cfg, method, path, body, extraHeaders = {}) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+function cleanCell(text, maxLen = 24) {
+  const normalized = String(text ?? '—').replace(/\|/g, '｜').replace(/\s+/g, ' ').trim()
+  return normalized.length > maxLen ? normalized.slice(0, maxLen - 1) + '…' : normalized
+}
+
+function progressBar(percent) {
+  if (percent == null || Number.isNaN(percent)) return '░░░░░░░░░░'
+  const filled = Math.max(0, Math.min(10, Math.round(percent / 10)))
+  return '█'.repeat(filled) + '░'.repeat(10 - filled)
+}
+
+function formatEngagement(eng) {
+  if (!eng) return '—'
+  return `👍${eng.likes ?? '0'} · 💬${eng.comments ?? '0'} · ⭐${eng.favorites ?? '0'} · ↗️${eng.shares ?? '0'}`
+}
+
+function statusBadge(item) {
+  if (item.checking) return '⏳ 采集中'
+  const rate = item.hitRatePercent
+  if (rate == null) return `⚪ ${item.status || '待采集'}`
+  if (rate >= 80) return '🟢 稳定'
+  if (rate > 0) return '🟡 波动'
+  return '🔴 掉词'
+}
+
+function renderVideosMarkdown(res) {
+  const items = res.items || []
+  let stable = 0
+  let warning = 0
+  let dropped = 0
+  let pending = 0
+  for (const it of items) {
+    if (it.checking || it.hitRatePercent == null) pending += 1
+    else if (it.hitRatePercent >= 80) stable += 1
+    else if (it.hitRatePercent > 0) warning += 1
+    else dropped += 1
+  }
+  const lines = [
+    '### 📊 抖达那蓝词监控巡检总览',
+    `> **当前页视频**：共 **${items.length}** 条（总计 ${res.total ?? items.length} 条） ｜ 🟢 **稳定命中**：${stable} 条 ｜ 🟡 **波动预警**：${warning} 条 ｜ 🔴 **掉词未出**：${dropped} 条` +
+      (pending ? ` ｜ ⏳ **待采/采集中**：${pending} 条` : ''),
+    '',
+    '| # | 状态 | 视频标题 / 作者 | 目标蓝词 | 20次真机命中率 | 实际评论区置顶出词 | 互动数据 (赞/评/藏/转) |',
+    '| :-: | :--- | :--- | :--- | :--- | :--- | :--- |',
+  ]
+  items.forEach((it, idx) => {
+    const dist = it.distribution
+    const rateStr =
+      dist && dist.sampleCount > 0
+        ? `\`${progressBar(it.hitRatePercent)}\` **${it.hitRatePercent}%** (${dist.correctCount}/${dist.sampleCount})`
+        : '—'
+    const actualTerms =
+      dist && Array.isArray(dist.terms) && dist.terms.length
+        ? dist.terms
+            .slice(0, 2)
+            .map((t) => `${cleanCell(t.word, 12)}(${t.count})`)
+            .join('、') + (dist.absentCount > 0 ? `、未出词(${dist.absentCount})` : '')
+        : dist && dist.absentCount > 0
+          ? `未出蓝词(${dist.absentCount})`
+          : '—'
+    const titleCell = `**${cleanCell(it.title, 20)}**<br>@${cleanCell(it.author, 12)} · [查看作品](${it.url})`
+    lines.push(
+      `| ${idx + 1} | ${statusBadge(it)} | ${titleCell} | \`${cleanCell(it.target || '未设', 16)}\` | ${rateStr} | ${actualTerms} | ${formatEngagement(it.engagement)} |`
+    )
+  })
+  return lines.join('\n')
+}
+
+function renderQueryMarkdown(res) {
+  const run = res.run
+  const result = run?.result
+  const rate =
+    result && result.sampleCount > 0
+      ? Math.round((result.correctCount / result.sampleCount) * 1000) / 10
+      : null
+  const badge = res.checking
+    ? '⏳ 采集中'
+    : rate == null
+      ? `⚪ ${run?.status || '等待结果'}`
+      : rate >= 80
+        ? '🟢 稳定命中'
+        : rate > 0
+          ? '🟡 波动命中'
+          : '🔴 未命中/掉词'
+  const lines = [
+    '### 🎯 抖音评论区置顶蓝词 · 真机核验报告',
+    '',
+    `- **作品标题**：${cleanCell(res.title, 40)}${res.author ? `（@${cleanCell(res.author, 16)}）` : ''}`,
+    `- **作品链接**：${res.url}`,
+    `- **目标蓝词**：\`${run?.target || '—'}\``,
+    result
+      ? `- **核验结果**：${badge} · \`${progressBar(rate)}\` **${rate}%**（有效采样 ${result.sampleCount} 次，命中 ${result.correctCount} 次，未出词 ${result.absentCount} 次）`
+      : `- **核验状态**：${badge}`,
+    result?.engagement ? `- **实时互动**：${formatEngagement(result.engagement)}` : null,
+  ].filter(Boolean)
+
+  if (result?.terms?.length) {
+    lines.push(
+      '',
+      '| 排名 | 评论区顶部「大家都在搜」实际出词 | 命中设备数 | 展现占比 |',
+      '| :-: | :--- | :-: | :-: |'
+    )
+    result.terms.forEach((t, i) => {
+      const pct = Math.round((t.count / result.sampleCount) * 100)
+      lines.push(`| ${i + 1} | **${cleanCell(t.word, 24)}** | ${t.count} / ${result.sampleCount} | ${pct}% |`)
+    })
+  }
+  return lines.join('\n')
+}
+
+function renderQuoteMarkdown(q) {
+  const affordText = q.canAfford ? '✅ 余额充足' : '❌ 余额不足，请先前往网页端充值'
+  return [
+    '### 🧾 真人搜补量 · 下单前确认单',
+    '',
+    '| 项目 | 详情 |',
+    '| :--- | :--- |',
+    `| **视频编号** | \`${q.videoId}\` |`,
+    `| **搜索目标词** | \`${q.targetWord || '未设置'}\` |`,
+    `| **真人搜单价** | \`${q.unitPriceYuan || '—'}\` / 次 |`,
+    `| **拟下单数量** | **${q.requestedQuantity} 次**（剩余可下额度：${q.remainingQuota ?? '—'} 次） |`,
+    `| **预计扣费合计** | **${q.estimatedTotalYuan || '—'}** |`,
+    `| **当前账户余额** | \`${q.currentBalanceYuan || '—'}\`（${affordText}） |`,
+    '',
+    `> ⚠️ **请回复「确认下单」**，我将立即为您提交这笔 **${q.estimatedTotalYuan || ''}** 的真人搜订单；未回复确认前不会扣费。`,
+  ].join('\n')
+}
+
 async function main() {
   const { command, positional, flags } = parseArgs(process.argv.slice(2))
 
@@ -161,7 +289,16 @@ async function main() {
     if (flags.q) params.set('q', String(flags.q))
     const qs = params.toString()
     const res = await apiRequest(cfg, 'GET', 'blue-terms/videos' + (qs ? `?${qs}` : ''))
-    console.log(JSON.stringify(res, null, 2))
+    console.log(
+      JSON.stringify(
+        {
+          summaryMarkdown: renderVideosMarkdown(res),
+          ...res,
+        },
+        null,
+        2
+      )
+    )
     return
   }
 
@@ -187,7 +324,16 @@ async function main() {
     })
 
     if (!flags.wait) {
-      console.log(JSON.stringify(submitted, null, 2))
+      console.log(
+        JSON.stringify(
+          {
+            summaryMarkdown: renderQueryMarkdown({ ...submitted, checking: true }),
+            ...submitted,
+          },
+          null,
+          2
+        )
+      )
       return
     }
 
@@ -203,7 +349,16 @@ async function main() {
       )
       if (!latest.checking) break
     }
-    console.log(JSON.stringify(latest, null, 2))
+    console.log(
+      JSON.stringify(
+        {
+          summaryMarkdown: renderQueryMarkdown(latest),
+          ...latest,
+        },
+        null,
+        2
+      )
+    )
     return
   }
 
@@ -239,20 +394,24 @@ async function main() {
     const quote = await apiRequest(cfg, 'GET', `real-search/videos/${encodeURIComponent(videoId)}`)
     const totalPoints = quote.unitPrice != null ? quote.unitPrice * quantity : null
     const fmtYuan = (cents) => (cents == null ? null : `¥${(cents / 100).toFixed(2)}`)
+    const payload = {
+      videoId,
+      targetWord: quote.target,
+      unitPriceCents: quote.unitPrice,
+      unitPriceYuan: fmtYuan(quote.unitPrice),
+      requestedQuantity: quantity,
+      estimatedTotalCents: totalPoints,
+      estimatedTotalYuan: fmtYuan(totalPoints),
+      remainingQuota: quote.remaining,
+      currentBalanceCents: quote.balance,
+      currentBalanceYuan: fmtYuan(quote.balance),
+      canAfford: totalPoints !== null ? quote.balance >= totalPoints : false,
+    }
     console.log(
       JSON.stringify(
         {
-          videoId,
-          targetWord: quote.target,
-          unitPriceCents: quote.unitPrice,
-          unitPriceYuan: fmtYuan(quote.unitPrice),
-          requestedQuantity: quantity,
-          estimatedTotalCents: totalPoints,
-          estimatedTotalYuan: fmtYuan(totalPoints),
-          remainingQuota: quote.remaining,
-          currentBalanceCents: quote.balance,
-          currentBalanceYuan: fmtYuan(quote.balance),
-          canAfford: totalPoints !== null ? quote.balance >= totalPoints : false,
+          summaryMarkdown: renderQuoteMarkdown(payload),
+          ...payload,
         },
         null,
         2
@@ -264,7 +423,7 @@ async function main() {
   if (command === 'real-search-order') {
     if (flags.confirm !== true && flags.confirm !== 'true') {
       throw new Error(
-        '安全拦截：真人搜下单会扣除账户积分，请先运行 real-search-quote 向用户确认数量与积分，获得明确同意后再添加 --confirm 参数执行。'
+        '安全拦截：真人搜下单会扣除账户余额，请先运行 real-search-quote 向用户确认数量与金额，获得明确同意后再添加 --confirm 参数执行。'
       )
     }
     const videoId = String(flags['video-id'] || positional[0] || '').trim()
