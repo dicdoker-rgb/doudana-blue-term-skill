@@ -110,7 +110,23 @@ function statusText(checking, rate, fallbackStatus) {
 }
 
 function extractTermRatios(dist) {
-  if (!dist || !dist.sampleCount || dist.sampleCount <= 0) return []
+  if (!dist) return []
+  if (Array.isArray(dist.terms) && dist.terms.some((t) => typeof t.ratio === 'string')) {
+    const list = dist.terms.map((t) => ({
+      word: t.word,
+      ratio: t.ratio,
+      isAbsent: false,
+    }))
+    if (dist.absentPercent && dist.absentPercent > 0) {
+      list.push({
+        word: '未出蓝词',
+        ratio: dist.absentRatio || `${dist.absentPercent}%`,
+        isAbsent: true,
+      })
+    }
+    return list
+  }
+  if (!dist.sampleCount || dist.sampleCount <= 0) return []
   const total = dist.sampleCount
   const list = (dist.terms || []).map((t) => ({
     word: t.word,
@@ -205,9 +221,11 @@ function renderQueryMarkdown(res) {
   const run = res.run
   const result = run?.result
   const rate =
-    result && result.sampleCount > 0
-      ? Math.round((result.correctCount / result.sampleCount) * 1000) / 10
-      : null
+    result?.targetHitPercent != null
+      ? result.targetHitPercent
+      : result && result.sampleCount > 0
+        ? Math.round((result.correctCount / result.sampleCount) * 1000) / 10
+        : null
   const block = renderSingleVideoBlock({
     index: null,
     title: res.title,
@@ -352,7 +370,8 @@ async function main() {
       const dist = q.run?.result
       const termRatios = extractTermRatios(dist).map(({ word, ratio }) => ({ word, ratio }))
       const targetHitRatio =
-        dist && dist.sampleCount > 0 ? pctText(dist.correctCount, dist.sampleCount) : null
+        dist?.targetHitRatio ??
+        (dist && dist.sampleCount > 0 ? pctText(dist.correctCount, dist.sampleCount) : null)
       return {
         summaryMarkdown: renderQueryMarkdown(q),
         id: q.id,

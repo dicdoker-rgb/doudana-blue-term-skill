@@ -125,12 +125,24 @@ def status_text(checking, rate, fallback):
 
 
 def extract_term_ratios(dist):
-    if not dist or not dist.get("sampleCount") or dist["sampleCount"] <= 0:
+    if not dist:
+        return []
+    terms = dist.get("terms") or []
+    if terms and isinstance(terms[0].get("ratio"), str):
+        res = [{"word": t["word"], "ratio": t["ratio"], "isAbsent": False} for t in terms]
+        if dist.get("absentPercent") and dist["absentPercent"] > 0:
+            res.append({
+                "word": "未出蓝词",
+                "ratio": dist.get("absentRatio") or f"{dist['absentPercent']}%",
+                "isAbsent": True,
+            })
+        return res
+    if not dist.get("sampleCount") or dist["sampleCount"] <= 0:
         return []
     total = dist["sampleCount"]
     res = [
         {"word": t["word"], "ratio": pct_text(t["count"], total), "isAbsent": False}
-        for t in (dist.get("terms") or [])
+        for t in terms
     ]
     if dist.get("absentCount", 0) > 0:
         res.append({"word": "未出蓝词", "ratio": pct_text(dist["absentCount"], total), "isAbsent": True})
@@ -210,9 +222,13 @@ def render_query_md(res):
     run = res.get("run") or {}
     result = run.get("result")
     rate = (
-        round((result["correctCount"] / result["sampleCount"]) * 1000) / 10
-        if result and result.get("sampleCount", 0) > 0
-        else None
+        result.get("targetHitPercent")
+        if result and result.get("targetHitPercent") is not None
+        else (
+            round((result["correctCount"] / result["sampleCount"]) * 1000) / 10
+            if result and result.get("sampleCount", 0) > 0
+            else None
+        )
     )
     block = render_single_block(
         None,
@@ -245,7 +261,11 @@ def render_quote_md(q):
 def strip_raw_counts(q):
     dist = (q.get("run") or {}).get("result")
     entries = extract_term_ratios(dist)
-    target_ratio = pct_text(dist["correctCount"], dist["sampleCount"]) if dist and dist.get("sampleCount", 0) > 0 else None
+    target_ratio = (
+        dist.get("targetHitRatio")
+        if dist and dist.get("targetHitRatio") is not None
+        else (pct_text(dist["correctCount"], dist["sampleCount"]) if dist and dist.get("sampleCount", 0) > 0 else None)
+    )
     return {
         "summaryMarkdown": render_query_md(q),
         "id": q.get("id"),
