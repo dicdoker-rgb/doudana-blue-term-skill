@@ -13,6 +13,7 @@ import uuid
 DEFAULT_BASE_URL = "https://doudana.com/api/v1"
 CONFIG_DIR = Path.home() / ".doudana"
 CONFIG_FILE = CONFIG_DIR / "config.json"
+REFS_FILE = CONFIG_DIR / "refs.json"
 
 
 def parse_args(argv):
@@ -60,6 +61,30 @@ def save_config(cfg):
             os.chmod(CONFIG_FILE, 0o600)
         except OSError:
             pass
+
+
+def save_refs(refs):
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        REFS_FILE.write_text(json.dumps(refs, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def resolve_video_ref(raw):
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    m = re.match(r"^#?(\d+)$", val)
+    if m and REFS_FILE.is_file():
+        try:
+            refs = json.loads(REFS_FILE.read_text(encoding="utf-8"))
+            found = refs.get(f"#{m.group(1)}")
+            if found and found.get("videoId"):
+                return found["videoId"]
+        except Exception:
+            pass
+    return val
 
 
 def api_request(cfg, method, path, body=None, extra_headers=None):
@@ -140,10 +165,7 @@ def extract_term_ratios(dist):
     if not dist.get("sampleCount") or dist["sampleCount"] <= 0:
         return []
     total = dist["sampleCount"]
-    res = [
-        {"word": t["word"], "ratio": pct_text(t["count"], total), "isAbsent": False}
-        for t in terms
-    ]
+    res = [{"word": t["word"], "ratio": pct_text(t["count"], total), "isAbsent": False} for t in terms]
     if dist.get("absentCount", 0) > 0:
         res.append({"word": "未出蓝词", "ratio": pct_text(dist["absentCount"], total), "isAbsent": True})
     return res
@@ -168,21 +190,10 @@ def render_single_block(index, title, author, url, target, checking, rate, fallb
     return "\n".join([line1, line2, *term_lines])
 
 
-def sanitize_video(it):
-    entries = extract_term_ratios(it.get("distribution"))
+def build_video_refs(items):
     return {
-        "id": it.get("id"),
-        "title": it.get("title"),
-        "author": it.get("author"),
-        "url": it.get("url"),
-        "target": it.get("target"),
-        "status": it.get("status"),
-        "checking": it.get("checking"),
-        "targetHitRatio": f"{it['hitRatePercent']}%" if it.get("hitRatePercent") is not None else None,
-        "hitRatePercent": it.get("hitRatePercent"),
-        "termRatios": [{"word": e["word"], "ratio": e["ratio"]} for e in entries],
-        "engagement": it.get("engagement"),
-        "lastCheckedAt": it.get("lastCheckedAt"),
+        f"#{idx + 1}": {"videoId": it.get("id"), "target": it.get("target")}
+        for idx, it in enumerate(items or [])
     }
 
 
@@ -298,45 +309,23 @@ def render_quote_md(q):
     ])
 
 
-def strip_raw_counts(q):
-    dist = (q.get("run") or {}).get("result")
-    entries = extract_term_ratios(dist)
-    target_ratio = (
-        dist.get("targetHitRatio")
-        if dist and dist.get("targetHitRatio") is not None
-        else (pct_text(dist["correctCount"], dist["sampleCount"]) if dist and dist.get("sampleCount", 0) > 0 else None)
-    )
-    return {
-        "summaryMarkdown": render_query_md(q),
-        "id": q.get("id"),
-        "videoId": q.get("videoId"),
-        "title": q.get("title"),
-        "author": q.get("author"),
-        "url": q.get("url"),
-        "checking": q.get("checking"),
-        "target": (q.get("run") or {}).get("target"),
-        "status": (q.get("run") or {}).get("status"),
-        "targetHitRatio": target_ratio,
-        "termRatios": [{"word": e["word"], "ratio": e["ratio"]} for e in entries],
-        "engagement": dist.get("engagement") if dist else None,
-    }
-
-
 def main():
     cmd, pos, flags = parse_args(sys.argv[1:])
+    full_json = bool(flags.get("json"))
+
     if cmd == "help" or flags.get("help"):
         print(json.dumps({
             "skill": "doudana-blue-term",
             "commands": [
                 "setup --key <ddn_live_xxx>",
                 "account",
-                "videos [--page 1] [--status matched|unmatched|checking|failed] [--q <keyword>]",
-                "video --video-id <uuid>",
-                "query [--url <口令或链接>] [--video-id <uuid>] [--word <目标蓝词>] [--wait]",
-                "schedule [--url <口令或链接>] [--video-id <uuid>] --word <目标蓝词> [--interval 60]",
+                "videos [--page 1] [--status matched|unmatched|checking|failed] [--q <词>]",
+                "video --video-id <#1|uuid>",
+                "query [--url <口令或链接>] [--video-id <#1|uuid>] [--word <词>] [--wait]",
+                "schedule [--url <链接>] [--video-id <#1|uuid>] --word <词> [--interval 60]",
                 "schedule-toggle --id <scheduleId> --enabled <true|false>",
-                "real-search-quote --video-id <uuid> [--quantity 20]",
-                "real-search-order --video-id <uuid> --quantity <N> --confirm",
+                "real-search-quote --video-id <#1|uuid> [--quantity 20]",
+                "real-search-order --video-id <#1|uuid> --quantity <N> --confirm",
             ],
         }, ensure_ascii=False, indent=2))
         return
@@ -350,14 +339,15 @@ def main():
         cfg = {"apiKey": key, "baseUrl": base_url}
         account = api_request(cfg, "GET", "account")
         save_config(cfg)
-        print(json.dumps({
-            "summaryMarkdown": render_account_welcome_md(account, True),
-            "configured": True,
-            "isFirstSetup": is_first_setup,
-            "configFile": str(CONFIG_FILE),
-            "baseUrl": base_url,
-            "account": account,
-        }, ensure_ascii=False, indent=2))
+        if full_json:
+            print(json.dumps({"summaryMarkdown": render_account_welcome_md(account, True), "configured": True, "isFirstSetup": is_first_setup, "configFile": str(CONFIG_FILE), "baseUrl": base_url, "account": account}, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps({
+                "summaryMarkdown": render_account_welcome_md(account, True),
+                "configured": True,
+                "balanceYuan": account.get("balanceYuan"),
+                "brands": [b.get("name") for b in (account.get("brands") or [])],
+            }, ensure_ascii=False, indent=2))
         return
 
     cfg = load_config()
@@ -368,10 +358,15 @@ def main():
 
     if cmd == "account":
         res = api_request(cfg, "GET", "account")
-        print(json.dumps({
-            "summaryMarkdown": render_account_welcome_md(res, False),
-            **res,
-        }, ensure_ascii=False, indent=2))
+        if full_json:
+            print(json.dumps({"summaryMarkdown": render_account_welcome_md(res, False), **res}, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps({
+                "summaryMarkdown": render_account_welcome_md(res, False),
+                "balanceYuan": res.get("balanceYuan"),
+                "brands": [b.get("name") for b in (res.get("brands") or [])],
+                "wordCount": len(res.get("words") or []),
+            }, ensure_ascii=False, indent=2))
         return
 
     if cmd == "videos":
@@ -381,19 +376,24 @@ def main():
                 params[k] = str(flags[k])
         qs = urllib.parse.urlencode(params)
         res = api_request(cfg, "GET", "blue-terms/videos" + (f"?{qs}" if qs else ""))
-        print(json.dumps({
-            "summaryMarkdown": render_videos_md(res),
-            "total": res.get("total"),
-            "page": res.get("page"),
-            "pageCount": res.get("pageCount"),
-            "items": [sanitize_video(x) for x in (res.get("items") or [])],
-        }, ensure_ascii=False, indent=2))
+        refs = build_video_refs(res.get("items"))
+        save_refs(refs)
+        if full_json:
+            print(json.dumps({"summaryMarkdown": render_videos_md(res), "refs": refs, **res}, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps({
+                "summaryMarkdown": render_videos_md(res),
+                "page": res.get("page"),
+                "pageCount": res.get("pageCount"),
+                "total": res.get("total"),
+                "refs": refs,
+            }, ensure_ascii=False, indent=2))
         return
 
     if cmd == "video":
-        vid = str(flags.get("video-id") or (pos[0] if pos else "")).strip()
+        vid = resolve_video_ref(flags.get("video-id") or (pos[0] if pos else ""))
         if not vid:
-            raise RuntimeError("请通过 --video-id 提供视频 UUID。")
+            raise RuntimeError("请通过 --video-id 提供视频 UUID 或序号（如 #1）。")
         print(json.dumps(api_request(cfg, "GET", f"blue-terms/videos/{urllib.parse.quote(vid)}"), ensure_ascii=False, indent=2))
         return
 
@@ -402,7 +402,7 @@ def main():
         if isinstance(flags.get("url"), str):
             body["url"] = flags["url"]
         if isinstance(flags.get("video-id"), str):
-            body["videoId"] = flags["video-id"]
+            body["videoId"] = resolve_video_ref(flags["video-id"])
         if isinstance(flags.get("word"), str):
             body["word"] = flags["word"]
         if isinstance(flags.get("brand"), str):
@@ -411,22 +411,31 @@ def main():
             body["brandId"] = flags["brand-id"]
         req_id = str(flags.get("idempotency-key") or uuid.uuid4())
         submitted = api_request(cfg, "POST", "blue-terms/queries", body, {"Idempotency-Key": req_id})
+
+        def fmt_lean(q):
+            return {"summaryMarkdown": render_query_md(q), "id": q.get("id"), "videoId": q.get("videoId"), "checking": q.get("checking")}
+
         if not flags.get("wait"):
-            print(json.dumps(strip_raw_counts({**submitted, "checking": True}), ensure_ascii=False, indent=2))
+            item = {**submitted, "checking": True}
+            print(json.dumps({"summaryMarkdown": render_query_md(item), **item} if full_json else fmt_lean(item), ensure_ascii=False, indent=2))
             return
         deadline = time.time() + float(flags.get("timeout-ms", 120000)) / 1000.0
         latest = submitted
         while time.time() < deadline:
-            time.sleep(4)
+            time.sleep(3)
             latest = api_request(cfg, "GET", f"blue-terms/queries/{urllib.parse.quote(submitted['id'])}?videoId={urllib.parse.quote(submitted['videoId'])}")
             if not latest.get("checking"):
                 break
-        print(json.dumps(strip_raw_counts(latest), ensure_ascii=False, indent=2))
+        print(json.dumps({"summaryMarkdown": render_query_md(latest), **latest} if full_json else fmt_lean(latest), ensure_ascii=False, indent=2))
         return
 
     if cmd == "schedule":
         body = {"intervalMinutes": int(flags.get("interval") or 60)}
-        for src, dst in (("url", "url"), ("video-id", "videoId"), ("word", "word"), ("brand", "brand"), ("brand-id", "brandId")):
+        if isinstance(flags.get("url"), str):
+            body["url"] = flags["url"]
+        if isinstance(flags.get("video-id"), str):
+            body["videoId"] = resolve_video_ref(flags["video-id"])
+        for src, dst in (("word", "word"), ("brand", "brand"), ("brand-id", "brandId")):
             if isinstance(flags.get(src), str):
                 body[dst] = flags[src]
         print(json.dumps(api_request(cfg, "POST", "blue-terms/schedules", body), ensure_ascii=False, indent=2))
@@ -441,9 +450,9 @@ def main():
         return
 
     if cmd == "real-search-quote":
-        vid = str(flags.get("video-id") or (pos[0] if pos else "")).strip()
+        vid = resolve_video_ref(flags.get("video-id") or (pos[0] if pos else ""))
         if not vid:
-            raise RuntimeError("请通过 --video-id 提供视频 UUID。")
+            raise RuntimeError("请通过 --video-id 提供视频 UUID 或序号（如 #1）。")
         qty = int(flags.get("quantity") or 20)
         quote = api_request(cfg, "GET", f"real-search/videos/{urllib.parse.quote(vid)}")
         unit = quote.get("unitPrice")
@@ -462,13 +471,22 @@ def main():
             "currentBalanceYuan": fmt(quote.get("balance")),
             "canAfford": (quote.get("balance", 0) >= total) if total is not None else False,
         }
-        print(json.dumps({"summaryMarkdown": render_quote_md(payload), **payload}, ensure_ascii=False, indent=2))
+        if full_json:
+            print(json.dumps({"summaryMarkdown": render_quote_md(payload), **payload}, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps({
+                "summaryMarkdown": render_quote_md(payload),
+                "videoId": vid,
+                "requestedQuantity": qty,
+                "canAfford": payload["canAfford"],
+                "estimatedTotalYuan": payload["estimatedTotalYuan"],
+            }, ensure_ascii=False, indent=2))
         return
 
     if cmd == "real-search-order":
         if flags.get("confirm") not in (True, "true"):
             raise RuntimeError("安全拦截：真人搜下单会扣除账户余额，请先运行 real-search-quote 向用户确认数量与金额，获得明确同意后再添加 --confirm 参数执行。")
-        vid = str(flags.get("video-id") or (pos[0] if pos else "")).strip()
+        vid = resolve_video_ref(flags.get("video-id") or (pos[0] if pos else ""))
         qty = int(flags.get("quantity") or 0)
         if not vid or qty < 1:
             raise RuntimeError("请提供有效的 --video-id 与正整数 --quantity。")

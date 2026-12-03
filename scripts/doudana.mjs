@@ -2,11 +2,13 @@
 import { randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const DEFAULT_BASE_URL = 'https://doudana.com/api/v1'
 const CONFIG_DIR = join(homedir(), '.doudana')
 const CONFIG_FILE = join(CONFIG_DIR, 'config.json')
+const REFS_FILE = join(CONFIG_DIR, 'refs.json')
 
 function parseArgs(argv) {
   const positional = []
@@ -34,7 +36,7 @@ function parseArgs(argv) {
   return { command: positional[0] || 'help', positional: positional.slice(1), flags }
 }
 
-function loadConfig() {
+export function loadConfig() {
   let fileCfg = {}
   if (existsSync(CONFIG_FILE)) {
     try {
@@ -49,7 +51,7 @@ function loadConfig() {
   }
 }
 
-function saveConfig(cfg) {
+export function saveConfig(cfg) {
   mkdirSync(CONFIG_DIR, { recursive: true })
   writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2) + '\n', 'utf8')
   try {
@@ -59,7 +61,32 @@ function saveConfig(cfg) {
   }
 }
 
-async function apiRequest(cfg, method, path, body, extraHeaders = {}) {
+function saveRefs(refs) {
+  try {
+    mkdirSync(CONFIG_DIR, { recursive: true })
+    writeFileSync(REFS_FILE, JSON.stringify(refs, null, 2) + '\n', 'utf8')
+  } catch {
+    // non-fatal cache
+  }
+}
+
+export function resolveVideoRef(raw) {
+  const value = String(raw || '').trim()
+  if (!value) return ''
+  const refMatch = /^#?(\d+)$/u.exec(value)
+  if (refMatch && existsSync(REFS_FILE)) {
+    try {
+      const refs = JSON.parse(readFileSync(REFS_FILE, 'utf8'))
+      const found = refs[`#${refMatch[1]}`]
+      if (found?.videoId) return found.videoId
+    } catch {
+      // fall through
+    }
+  }
+  return value
+}
+
+export async function apiRequest(cfg, method, path, body, extraHeaders = {}) {
   if (!cfg.apiKey) {
     throw new Error(
       '尚未配置 API Key。请前往 https://doudana.com/ai-assistant 生成密钥，并运行 setup --key ddn_live_xxx'
@@ -160,25 +187,7 @@ function renderSingleVideoBlock({ index, title, author, url, target, checking, r
   return [line1, line2, ...termLines].join('\n')
 }
 
-function sanitizeVideoForAgent(it) {
-  const termRatios = extractTermRatios(it.distribution).map(({ word, ratio }) => ({ word, ratio }))
-  return {
-    id: it.id,
-    title: it.title,
-    author: it.author,
-    url: it.url,
-    target: it.target,
-    status: it.status,
-    checking: it.checking,
-    targetHitRatio: it.hitRatePercent != null ? `${it.hitRatePercent}%` : null,
-    hitRatePercent: it.hitRatePercent,
-    termRatios,
-    engagement: it.engagement,
-    lastCheckedAt: it.lastCheckedAt,
-  }
-}
-
-function renderVideosMarkdown(res) {
+export function renderVideosMarkdown(res) {
   const items = res.items || []
   let stable = 0
   let warning = 0
@@ -217,7 +226,18 @@ function renderVideosMarkdown(res) {
   return `${summaryHeader}\n\n---\n\n${blocks.join('\n\n---\n\n')}`
 }
 
-function renderQueryMarkdown(res) {
+export function buildVideoRefs(items) {
+  const refs = {}
+  ;(items || []).forEach((it, idx) => {
+    refs[`#${idx + 1}`] = {
+      videoId: it.id,
+      target: it.target || null,
+    }
+  })
+  return refs
+}
+
+export function renderQueryMarkdown(res) {
   const run = res.run
   const result = run?.result
   const rate =
@@ -241,8 +261,8 @@ function renderQueryMarkdown(res) {
   return `### 🎯 抖音评论区置顶蓝词 · 核验播报\n\n${block}`
 }
 
-function renderAccountWelcomeMarkdown(account, isFirstSetup = false) {
-  const userName = escapeInlineName(account?.user?.name || account?.user?.username || '用户')
+export function renderAccountWelcomeMarkdown(account, isFirstSetup = false) {
+  const userName = cleanInline(account?.user?.name || account?.user?.username || '用户')
   const balanceCents = Number(account?.balanceCents ?? 0)
   const balanceYuan = account?.balanceYuan || '¥0.00'
   const scheduleYuan = account?.pricing?.blueTermScheduleYuan || '¥1.00'
@@ -277,11 +297,7 @@ function renderAccountWelcomeMarkdown(account, isFirstSetup = false) {
   return lines.join('\n')
 }
 
-function escapeInlineName(text) {
-  return String(text ?? '').replace(/`/g, "'").replace(/\s+/g, ' ').trim()
-}
-
-function renderQuoteMarkdown(q) {
+export function renderQuoteMarkdown(q) {
   const affordText = q.canAfford
     ? '✅ 余额充足'
     : '❌ 余额不足，请前往 [Doudana · 余额充值](https://doudana.com/points) 充值'
@@ -296,162 +312,110 @@ function renderQuoteMarkdown(q) {
   ].join('\n')
 }
 
-async function main() {
-  const { command, positional, flags } = parseArgs(process.argv.slice(2))
-
-  if (command === 'help' || flags.help) {
-    console.log(
-      JSON.stringify(
-        {
-          skill: 'doudana-blue-term',
-          commands: [
-            'setup --key <ddn_live_xxx> [--base-url https://doudana.com/api/v1]',
-            'account',
-            'videos [--page 1] [--status matched|unmatched|checking|failed] [--view all|scheduled|temporary] [--q <keyword>]',
-            'video --video-id <uuid>',
-            'query [--url <口令或链接>] [--video-id <uuid>] [--word <目标蓝词>] [--brand <品牌名>] [--wait]',
-            'schedule [--url <口令或链接>] [--video-id <uuid>] --word <目标蓝词> [--interval 60]',
-            'schedule-toggle --id <scheduleId> --enabled <true|false>',
-            'real-search-quote --video-id <uuid> [--quantity 20]',
-            'real-search-order --video-id <uuid> --quantity <N> --confirm',
-          ],
-        },
-        null,
-        2
-      )
-    )
-    return
-  }
+export async function runAction(command, params = {}) {
+  const cfg = loadConfig()
+  if (params.baseUrl) cfg.baseUrl = String(params.baseUrl).replace(/\/+$/, '')
+  if (params.apiKey) cfg.apiKey = String(params.apiKey).trim()
+  const fullJson = Boolean(params.json)
 
   if (command === 'setup') {
-    const key = String(flags.key || positional[0] || '').trim()
-    const baseUrl = String(flags['base-url'] || DEFAULT_BASE_URL)
-      .trim()
-      .replace(/\/+$/, '')
+    const key = String(params.key || '').trim()
+    const baseUrl = String(params.baseUrl || DEFAULT_BASE_URL).trim().replace(/\/+$/, '')
     if (!key.startsWith('ddn_live_')) {
       throw new Error('请提供以 ddn_live_ 开头的有效 Doudana API Key。')
     }
     const isFirstSetup = !existsSync(CONFIG_FILE)
-    const cfg = { apiKey: key, baseUrl }
-    const account = await apiRequest(cfg, 'GET', 'account')
-    saveConfig(cfg)
-    console.log(
-      JSON.stringify(
-        {
-          summaryMarkdown: renderAccountWelcomeMarkdown(account, true),
-          configured: true,
-          isFirstSetup,
-          configFile: CONFIG_FILE,
-          baseUrl,
-          account,
-        },
-        null,
-        2
-      )
-    )
-    return
-  }
-
-  const cfg = loadConfig()
-  if (typeof flags['base-url'] === 'string') {
-    cfg.baseUrl = flags['base-url'].replace(/\/+$/, '')
-  }
-  if (typeof flags.key === 'string') {
-    cfg.apiKey = flags.key.trim()
+    const nextCfg = { apiKey: key, baseUrl }
+    const account = await apiRequest(nextCfg, 'GET', 'account')
+    saveConfig(nextCfg)
+    if (fullJson) {
+      return {
+        summaryMarkdown: renderAccountWelcomeMarkdown(account, true),
+        configured: true,
+        isFirstSetup,
+        configFile: CONFIG_FILE,
+        baseUrl,
+        account,
+      }
+    }
+    return {
+      summaryMarkdown: renderAccountWelcomeMarkdown(account, true),
+      configured: true,
+      balanceYuan: account.balanceYuan,
+      brands: (account.brands || []).map((b) => b.name),
+    }
   }
 
   if (command === 'account') {
     const res = await apiRequest(cfg, 'GET', 'account')
-    console.log(
-      JSON.stringify(
-        {
-          summaryMarkdown: renderAccountWelcomeMarkdown(res, false),
-          ...res,
-        },
-        null,
-        2
-      )
-    )
-    return
+    if (fullJson) {
+      return { summaryMarkdown: renderAccountWelcomeMarkdown(res, false), ...res }
+    }
+    return {
+      summaryMarkdown: renderAccountWelcomeMarkdown(res, false),
+      balanceYuan: res.balanceYuan,
+      brands: (res.brands || []).map((b) => b.name),
+      wordCount: (res.words || []).length,
+    }
   }
 
   if (command === 'videos') {
-    const params = new URLSearchParams()
-    if (flags.page) params.set('page', String(flags.page))
-    if (flags.status) params.set('status', String(flags.status))
-    if (flags.view) params.set('view', String(flags.view))
-    if (flags.q) params.set('q', String(flags.q))
-    const qs = params.toString()
+    const qsParams = new URLSearchParams()
+    if (params.page) qsParams.set('page', String(params.page))
+    if (params.status) qsParams.set('status', String(params.status))
+    if (params.view) qsParams.set('view', String(params.view))
+    if (params.q) qsParams.set('q', String(params.q))
+    const qs = qsParams.toString()
     const res = await apiRequest(cfg, 'GET', 'blue-terms/videos' + (qs ? `?${qs}` : ''))
-    console.log(
-      JSON.stringify(
-        {
-          summaryMarkdown: renderVideosMarkdown(res),
-          total: res.total,
-          page: res.page,
-          pageCount: res.pageCount,
-          items: (res.items || []).map(sanitizeVideoForAgent),
-        },
-        null,
-        2
-      )
-    )
-    return
+    const refs = buildVideoRefs(res.items)
+    saveRefs(refs)
+    if (fullJson) {
+      return { summaryMarkdown: renderVideosMarkdown(res), refs, ...res }
+    }
+    return {
+      summaryMarkdown: renderVideosMarkdown(res),
+      page: res.page,
+      pageCount: res.pageCount,
+      total: res.total,
+      refs,
+    }
   }
 
   if (command === 'video') {
-    const videoId = String(flags['video-id'] || positional[0] || '').trim()
-    if (!videoId) throw new Error('请通过 --video-id 提供视频 UUID。')
-    const res = await apiRequest(cfg, 'GET', `blue-terms/videos/${encodeURIComponent(videoId)}`)
-    console.log(JSON.stringify(res, null, 2))
-    return
+    const videoId = resolveVideoRef(params.videoId)
+    if (!videoId) throw new Error('请通过 --video-id 提供视频 UUID 或序号（如 #1）。')
+    return apiRequest(cfg, 'GET', `blue-terms/videos/${encodeURIComponent(videoId)}`)
   }
 
   if (command === 'query') {
     const body = {}
-    if (typeof flags.url === 'string') body.url = flags.url
-    if (typeof flags['video-id'] === 'string') body.videoId = flags['video-id']
-    if (typeof flags.word === 'string') body.word = flags.word
-    if (typeof flags.brand === 'string') body.brand = flags.brand
-    if (typeof flags['brand-id'] === 'string') body.brandId = flags['brand-id']
-    const requestId = typeof flags['idempotency-key'] === 'string' ? flags['idempotency-key'] : randomUUID()
+    if (params.url) body.url = String(params.url)
+    if (params.videoId) body.videoId = resolveVideoRef(params.videoId)
+    if (params.word) body.word = String(params.word)
+    if (params.brand) body.brand = String(params.brand)
+    if (params.brandId) body.brandId = String(params.brandId)
+    const requestId = params.idempotencyKey || randomUUID()
 
     const submitted = await apiRequest(cfg, 'POST', 'blue-terms/queries', body, {
       'Idempotency-Key': requestId,
     })
 
-    const stripRawCounts = (q) => {
-      const dist = q.run?.result
-      const termRatios = extractTermRatios(dist).map(({ word, ratio }) => ({ word, ratio }))
-      const targetHitRatio =
-        dist?.targetHitRatio ??
-        (dist && dist.sampleCount > 0 ? pctText(dist.correctCount, dist.sampleCount) : null)
-      return {
-        summaryMarkdown: renderQueryMarkdown(q),
-        id: q.id,
-        videoId: q.videoId,
-        title: q.title,
-        author: q.author,
-        url: q.url,
-        checking: q.checking,
-        target: q.run?.target ?? null,
-        status: q.run?.status ?? null,
-        targetHitRatio,
-        termRatios,
-        engagement: dist?.engagement ?? null,
-      }
+    const formatLean = (q) => ({
+      summaryMarkdown: renderQueryMarkdown(q),
+      id: q.id,
+      videoId: q.videoId,
+      checking: q.checking,
+    })
+
+    if (!params.wait) {
+      return fullJson ? { summaryMarkdown: renderQueryMarkdown({ ...submitted, checking: true }), ...submitted } : formatLean({ ...submitted, checking: true })
     }
 
-    if (!flags.wait) {
-      console.log(JSON.stringify(stripRawCounts({ ...submitted, checking: true }), null, 2))
-      return
-    }
-
-    const timeoutMs = Number(flags['timeout-ms'] || 120_000)
+    const timeoutMs = Number(params.timeoutMs || 120_000)
     const started = Date.now()
     let latest = submitted
     while (Date.now() - started < timeoutMs) {
-      await sleep(4_000)
+      await sleep(3_000)
       latest = await apiRequest(
         cfg,
         'GET',
@@ -459,39 +423,31 @@ async function main() {
       )
       if (!latest.checking) break
     }
-    console.log(JSON.stringify(stripRawCounts(latest), null, 2))
-    return
+    return fullJson ? { summaryMarkdown: renderQueryMarkdown(latest), ...latest } : formatLean(latest)
   }
 
   if (command === 'schedule') {
-    const body = {
-      intervalMinutes: Number(flags.interval || 60),
-    }
-    if (typeof flags.url === 'string') body.url = flags.url
-    if (typeof flags['video-id'] === 'string') body.videoId = flags['video-id']
-    if (typeof flags.word === 'string') body.word = flags.word
-    if (typeof flags.brand === 'string') body.brand = flags.brand
-    if (typeof flags['brand-id'] === 'string') body.brandId = flags['brand-id']
-    const res = await apiRequest(cfg, 'POST', 'blue-terms/schedules', body)
-    console.log(JSON.stringify(res, null, 2))
-    return
+    const body = { intervalMinutes: Number(params.intervalMinutes || 60) }
+    if (params.url) body.url = String(params.url)
+    if (params.videoId) body.videoId = resolveVideoRef(params.videoId)
+    if (params.word) body.word = String(params.word)
+    if (params.brand) body.brand = String(params.brand)
+    if (params.brandId) body.brandId = String(params.brandId)
+    return apiRequest(cfg, 'POST', 'blue-terms/schedules', body)
   }
 
   if (command === 'schedule-toggle') {
-    const id = String(flags.id || positional[0] || '').trim()
-    if (!id) throw new Error('请通过 --id 提供定时任务 UUID。')
-    const enabled = String(flags.enabled) === 'true'
-    const res = await apiRequest(cfg, 'PATCH', `blue-terms/schedules/${encodeURIComponent(id)}`, {
-      enabled,
+    const id = String(params.id || '').trim()
+    if (!id) throw new Error('请提供定时任务 ID。')
+    return apiRequest(cfg, 'PATCH', `blue-terms/schedules/${encodeURIComponent(id)}`, {
+      enabled: params.enabled === true || String(params.enabled) === 'true',
     })
-    console.log(JSON.stringify(res, null, 2))
-    return
   }
 
   if (command === 'real-search-quote') {
-    const videoId = String(flags['video-id'] || positional[0] || '').trim()
-    if (!videoId) throw new Error('请通过 --video-id 提供视频 UUID。')
-    const quantity = Number(flags.quantity || 20)
+    const videoId = resolveVideoRef(params.videoId)
+    if (!videoId) throw new Error('请通过 --video-id 提供视频 UUID 或序号（如 #1）。')
+    const quantity = Number(params.quantity || 20)
     const quote = await apiRequest(cfg, 'GET', `real-search/videos/${encodeURIComponent(videoId)}`)
     const totalCents = quote.unitPrice != null ? quote.unitPrice * quantity : null
     const fmtYuan = (cents) => (cents == null ? null : `¥${(cents / 100).toFixed(2)}`)
@@ -508,11 +464,58 @@ async function main() {
       currentBalanceYuan: fmtYuan(quote.balance),
       canAfford: totalCents !== null ? quote.balance >= totalCents : false,
     }
+    if (fullJson) return { summaryMarkdown: renderQuoteMarkdown(payload), ...payload }
+    return {
+      summaryMarkdown: renderQuoteMarkdown(payload),
+      videoId,
+      requestedQuantity: quantity,
+      canAfford: payload.canAfford,
+      estimatedTotalYuan: payload.estimatedTotalYuan,
+    }
+  }
+
+  if (command === 'real-search-order') {
+    if (params.confirm !== true && String(params.confirm) !== 'true') {
+      throw new Error(
+        '安全拦截：真人搜下单会扣除账户余额，请先运行 real-search-quote 向用户确认数量与金额，获得明确同意后再添加 --confirm 参数执行。'
+      )
+    }
+    const videoId = resolveVideoRef(params.videoId)
+    const quantity = Number(params.quantity)
+    if (!videoId || !Number.isSafeInteger(quantity) || quantity < 1) {
+      throw new Error('请提供有效的 --video-id 与正整数 --quantity。')
+    }
+    const requestId = params.idempotencyKey || randomUUID()
+    return apiRequest(
+      cfg,
+      'POST',
+      'real-search/orders',
+      { videoId, quantity },
+      { 'Idempotency-Key': requestId }
+    )
+  }
+
+  throw new Error(`未知子命令: ${command}，运行 help 查看支持的命令。`)
+}
+
+async function cliMain() {
+  const { command, positional, flags } = parseArgs(process.argv.slice(2))
+  if (command === 'help' || flags.help) {
     console.log(
       JSON.stringify(
         {
-          summaryMarkdown: renderQuoteMarkdown(payload),
-          ...payload,
+          skill: 'doudana-blue-term',
+          commands: [
+            'setup --key <ddn_live_xxx>',
+            'account',
+            'videos [--page 1] [--status matched|unmatched|checking|failed] [--q <词>]',
+            'video --video-id <#1|uuid>',
+            'query [--url <口令或链接>] [--video-id <#1|uuid>] [--word <词>] [--wait]',
+            'schedule [--url <链接>] [--video-id <#1|uuid>] --word <词> [--interval 60]',
+            'schedule-toggle --id <scheduleId> --enabled <true|false>',
+            'real-search-quote --video-id <#1|uuid> [--quantity 20]',
+            'real-search-order --video-id <#1|uuid> --quantity <N> --confirm',
+          ],
         },
         null,
         2
@@ -521,33 +524,38 @@ async function main() {
     return
   }
 
-  if (command === 'real-search-order') {
-    if (flags.confirm !== true && flags.confirm !== 'true') {
-      throw new Error(
-        '安全拦截：真人搜下单会扣除账户余额，请先运行 real-search-quote 向用户确认数量与金额，获得明确同意后再添加 --confirm 参数执行。'
-      )
-    }
-    const videoId = String(flags['video-id'] || positional[0] || '').trim()
-    const quantity = Number(flags.quantity)
-    if (!videoId || !Number.isSafeInteger(quantity) || quantity < 1) {
-      throw new Error('请提供有效的 --video-id 与正整数 --quantity。')
-    }
-    const requestId = typeof flags['idempotency-key'] === 'string' ? flags['idempotency-key'] : randomUUID()
-    const res = await apiRequest(
-      cfg,
-      'POST',
-      'real-search/orders',
-      { videoId, quantity },
-      { 'Idempotency-Key': requestId }
-    )
-    console.log(JSON.stringify(res, null, 2))
-    return
-  }
-
-  throw new Error(`未知子命令: ${command}，运行 help 查看支持的命令。`)
+  const result = await runAction(command, {
+    key: flags.key ?? positional[0],
+    baseUrl: flags['base-url'],
+    apiKey: typeof flags.key === 'string' && command !== 'setup' ? flags.key : undefined,
+    page: flags.page,
+    status: flags.status,
+    view: flags.view,
+    q: flags.q,
+    videoId: flags['video-id'] ?? (['video', 'real-search-quote', 'real-search-order'].includes(command) ? positional[0] : undefined),
+    url: flags.url,
+    word: flags.word,
+    brand: flags.brand,
+    brandId: flags['brand-id'],
+    wait: Boolean(flags.wait),
+    timeoutMs: flags['timeout-ms'],
+    intervalMinutes: flags.interval,
+    id: flags.id ?? (command === 'schedule-toggle' ? positional[0] : undefined),
+    enabled: flags.enabled,
+    quantity: flags.quantity,
+    confirm: flags.confirm,
+    idempotencyKey: flags['idempotency-key'],
+    json: Boolean(flags.json),
+  })
+  console.log(JSON.stringify(result, null, 2))
 }
 
-main().catch((err) => {
-  console.error(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }, null, 2))
-  process.exit(1)
-})
+const isEntrypoint =
+  process.argv[1] &&
+  resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1])
+if (isEntrypoint) {
+  cliMain().catch((err) => {
+    console.error(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }, null, 2))
+    process.exit(1)
+  })
+}
