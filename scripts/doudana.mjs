@@ -392,7 +392,7 @@ async function main() {
     if (!videoId) throw new Error('请通过 --video-id 提供视频 UUID。')
     const quantity = Number(flags.quantity || 20)
     const quote = await apiRequest(cfg, 'GET', `real-search/videos/${encodeURIComponent(videoId)}`)
-    const totalPoints = quote.unitPrice != null ? quote.unitPrice * quantity : null
+    const totalCents = quote.unitPrice != null ? quote.unitPrice * quantity : null
     const fmtYuan = (cents) => (cents == null ? null : `¥${(cents / 100).toFixed(2)}`)
     const payload = {
       videoId,
@@ -400,12 +400,12 @@ async function main() {
       unitPriceCents: quote.unitPrice,
       unitPriceYuan: fmtYuan(quote.unitPrice),
       requestedQuantity: quantity,
-      estimatedTotalCents: totalPoints,
-      estimatedTotalYuan: fmtYuan(totalPoints),
+      estimatedTotalCents: totalCents,
+      estimatedTotalYuan: fmtYuan(totalCents),
       remainingQuota: quote.remaining,
       currentBalanceCents: quote.balance,
       currentBalanceYuan: fmtYuan(quote.balance),
-      canAfford: totalPoints !== null ? quote.balance >= totalPoints : false,
+      canAfford: totalCents !== null ? quote.balance >= totalCents : false,
     }
     console.log(
       JSON.stringify(
