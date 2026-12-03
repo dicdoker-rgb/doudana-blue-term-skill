@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline'
-import { runAction } from './doudana.mjs'
+import { renderQueryMarkdown, runAction } from './doudana.mjs'
 
 const SERVER_INFO = {
   name: 'doudana-blue-term',
-  version: '1.1.0',
+  version: '1.2.0',
 }
 
 const TOOLS = [
@@ -26,7 +26,7 @@ const TOOLS = [
   },
   {
     name: 'doudana_videos',
-    description: '查看我关注的抖音视频列表与评论区置顶蓝词出词比例、掉词预警与四维互动数据。',
+    description: '巡检已关注视频的目标词命中和采集状态。默认每条视频一行，指定 details=true 展开本页全部出词和互动数据。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -37,12 +37,24 @@ const TOOLS = [
           description: '可选按状态筛选',
         },
         q: { type: 'string', description: '按视频标题、作者或蓝词筛选' },
+        details: { type: 'boolean', description: '是否展开本页每条视频的详细数据，默认 false' },
       },
     },
   },
   {
+    name: 'doudana_video',
+    description: '只读查看指定关注视频的最近有效蓝词结果、完整出词和互动数据，无需重新采集。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        videoId: { type: 'string', description: '视频 UUID 或最近一次关注列表中的序号（如 #1）' },
+      },
+      required: ['videoId'],
+    },
+  },
+  {
     name: 'doudana_query',
-    description: '对抖音视频或分享口令发起云端真机蓝词核验，返回全部置顶词占比。可传入 url+word 或关注列表序号 #1/#2。',
+    description: '提交新的真机蓝词核验，立即返回任务编号。用 doudana_query_status 查看进度和结果。可传 url+word 或已关注视频。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -50,8 +62,19 @@ const TOOLS = [
         videoId: { type: 'string', description: '已关注视频 UUID 或列表序号（如 #1）' },
         word: { type: 'string', description: '目标蓝词关键词（已有监控视频复查可不填）' },
         brand: { type: 'string', description: '多品牌账号时可指定品牌名' },
-        wait: { type: 'boolean', description: '是否等待真机核验出结果，默认 true' },
+        wait: { type: 'boolean', description: '用户明确要求等结果时传 true，默认 false' },
       },
+    },
+  },
+  {
+    name: 'doudana_query_status',
+    description: '用任务编号查看已提交的蓝词核验进度或完整出词。只查询状态。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'doudana_query 返回的核验任务编号' },
+      },
+      required: ['runId'],
     },
   },
   {
@@ -114,16 +137,39 @@ async function handleToolCall(name, args = {}) {
         page: args.page,
         status: args.status,
         q: args.q,
+        details: args.details === true,
       })
       break
+    case 'doudana_video': {
+      const video = await runAction('video', { videoId: args.videoId })
+      const latest = video.selected
+      const run = {
+        ...latest,
+        status: latest?.status ?? video.status,
+        result: {
+          ...latest?.result,
+          engagement: latest?.result?.engagement ?? video.engagement,
+        },
+      }
+      const summaryMarkdown = renderQueryMarkdown({ ...video, run, checking: false })
+      result = {
+        summaryMarkdown: video.checking
+          ? `${summaryMarkdown}\n\n另有一轮核验正在采集。`
+          : summaryMarkdown,
+      }
+      break
+    }
     case 'doudana_query':
       result = await runAction('query', {
         url: args.url,
         videoId: args.videoId,
         word: args.word,
         brand: args.brand,
-        wait: args.wait !== false,
+        wait: args.wait === true,
       })
+      break
+    case 'doudana_query_status':
+      result = await runAction('query-status', { runId: args.runId })
       break
     case 'doudana_schedule':
       if (args.scheduleId) {
@@ -157,11 +203,14 @@ async function handleToolCall(name, args = {}) {
       throw new Error(`未知工具: ${name}`)
   }
 
-  const text = result?.summaryMarkdown
+  let text = result?.summaryMarkdown
     ? result.refs
       ? `${result.summaryMarkdown}\n\n<!-- refs: ${JSON.stringify(result.refs)} -->`
       : result.summaryMarkdown
     : JSON.stringify(result, null, 2)
+  if (name === 'doudana_query' || name === 'doudana_query_status') {
+    text += `\n\n任务编号 \`${result.id}\``
+  }
 
   return {
     content: [{ type: 'text', text }],

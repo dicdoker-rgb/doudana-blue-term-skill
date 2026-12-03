@@ -2,9 +2,9 @@
 
 一键让你的 AI 助手（**腾讯 WorkBuddy / Claude Code / Cursor / OpenClaw / Codex**）随时查询你关注的抖音视频评论区置顶蓝词（「大家都在搜」）展现占比、即时测蓝词、按需补真人搜。
 
-- **双模极速接入**：同时支持 **原生 MCP Server（一轮直出，零路径探测，推荐提速用）** 与 **标准 `SKILL.md` CLI 技能包**。
+- **两种接入方式**：支持原生 MCP Server 和标准 `SKILL.md` CLI 技能包。
 - **开箱即用引导礼**：首次安装或绑定密钥时自动输出中文自我介绍、能力清单与当前账户余额/充值提醒。
-- **极简高可读播报**：按单条视频逐行清晰呈现「标题 + 目标词状态 → 互动数据 → 全部实际出词与占比」，无冗余 JSON 拖慢模型生成。
+- **巡检与详情**：关注列表默认每条一行，点开一条可查看完整出词、占比和互动数据。
 - **零依赖跨平台**：内置 `Node.js`（含 CLI + MCP Server）与 `Python 3` 标准库脚本，无需 `npm install` / `pip install`。
 
 ---
@@ -44,11 +44,16 @@ curl -fsSL https://doudana.com/downloads/install.sh | bash
   }
 }
 ```
-配置 MCP 后，AI 无需检索目录与拼命令，**一次工具调用直接返回完整蓝词播报**。
+在 Codex 可用 `codex mcp add doudana -- node "<技能目录>/scripts/mcp.mjs"` 注册本地 MCP，并用 `codex mcp get doudana` 核对配置。技能复用本机已绑定的 Doudana 密钥。
+
+### 查询和巡检
+
+- `doudana_videos` 查看关注列表。用 `doudana_video` 查看一条的详细结果，或传 `details: true` 展开本页。CLI 对应 `videos --details`。
+- `doudana_query` 提交真机核验并返回任务编号。用 `doudana_query_status` 或 CLI 的 `query-status --run-id <任务编号>` 查看进度。需要等待结果时，可传 `wait: true` 或使用 `query --wait`。
 
 ---
 
-## 输出效果示例
+## 单条视频详情示例
 
 > **#2 《查出肝硬化先别绝望，它不是绝症，是可以长期管控的慢性肝病》**（@王玉娟医生 · [查看作品](https://www.douyin.com/video/...)） ｜ **目标词**：`肝硬化腹水是怎么形成的` ｜ **状态**：🟡 波动命中（**40%**）
 > - **互动数据**：👍 点赞 `67` · 💬 评论 `6` · ⭐ 收藏 `16` · ↗️ 分享 `1`

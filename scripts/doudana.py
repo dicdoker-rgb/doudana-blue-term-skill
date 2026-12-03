@@ -87,7 +87,7 @@ def resolve_video_ref(raw):
     return val
 
 
-def api_request(cfg, method, path, body=None, extra_headers=None):
+def api_request(cfg, method, path, body=None, extra_headers=None, timeout=30):
     if not cfg["apiKey"]:
         raise RuntimeError("尚未配置 API Key。请前往 https://doudana.com/ai-assistant 生成密钥，并运行 setup --key ddn_live_xxx")
     url = f"{cfg['baseUrl']}/{path.lstrip('/')}"
@@ -104,7 +104,7 @@ def api_request(cfg, method, path, body=None, extra_headers=None):
         headers.update(extra_headers)
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace")
@@ -171,12 +171,13 @@ def extract_term_ratios(dist):
     return res
 
 
-def render_single_block(index, title, author, url, target, checking, rate, fallback, engagement, term_ratios):
+def render_single_block(index, title, author, url, target, checking, rate, fallback, engagement, term_ratios, status_override=None):
     prefix = f"#{index} " if index is not None else ""
     author_part = f"@{clean_inline(author)} · " if author else ""
     link_part = f"[查看作品]({url})" if url else ""
     meta_paren = f"（{author_part}{link_part}）" if (author_part or link_part) else ""
-    line1 = f"**{prefix}《{clean_inline(title)}》**{meta_paren} ｜ **目标词**：`{clean_inline(target or '未设')}` ｜ **状态**：{status_text(checking, rate, fallback)}"
+    status = status_override if status_override is not None else status_text(checking, rate, fallback)
+    line1 = f"**{prefix}《{clean_inline(title)}》**{meta_paren} ｜ **目标词**：`{clean_inline(target or '未设')}` ｜ **状态**：{status}"
     line2 = fmt_eng_line(engagement)
     if term_ratios:
         term_lines = [
@@ -197,36 +198,32 @@ def build_video_refs(items):
     }
 
 
-def render_videos_md(res):
+def render_videos_md(res, details=False):
     items = res.get("items") or []
-    stable = sum(1 for x in items if not x.get("checking") and x.get("hitRatePercent") is not None and x["hitRatePercent"] >= 80)
-    warning = sum(1 for x in items if not x.get("checking") and x.get("hitRatePercent") is not None and 0 < x["hitRatePercent"] < 80)
-    dropped = sum(1 for x in items if not x.get("checking") and x.get("hitRatePercent") == 0)
-    pending = len(items) - stable - warning - dropped
     header = (
-        f"### 📊 关注视频蓝词播报（当前页 {len(items)} 条 / 总计 {res.get('total', len(items))} 条 ｜ "
-        f"🟢 稳定 {stable} · 🟡 波动 {warning} · 🔴 掉词 {dropped}"
-        + (f" · ⏳ 待查 {pending}" if pending else "")
-        + "）"
+        f"### 关注视频蓝词（第 {res.get('page', 1)} / {res.get('pageCount', 1)} 页"
+        f" · 当前 {len(items)} 条 / 共 {res.get('total', len(items))} 条）"
     )
     if not items:
-        return f"{header}\n\n当前暂无关注的监控视频。"
-    blocks = [
-        render_single_block(
-            idx + 1,
-            it.get("title"),
-            it.get("author"),
-            it.get("url"),
-            it.get("target"),
-            it.get("checking"),
-            it.get("hitRatePercent"),
-            it.get("status"),
-            it.get("engagement"),
-            extract_term_ratios(it.get("distribution")),
-        )
-        for idx, it in enumerate(items)
-    ]
-    return f"{header}\n\n---\n\n" + "\n\n---\n\n".join(blocks)
+        return f"{header}\n\n没有符合条件的监控视频。"
+
+    blocks = []
+    for idx, it in enumerate(items, 1):
+        title, target = it.get("title"), it.get("target")
+        state = it.get("status") or ("查询中" if it.get("checking") else "待查")
+        rate = it.get("hitRatePercent")
+        status = state if rate is None else f"{state} {rate:g}%"
+        if details:
+            blocks.append(render_single_block(
+                idx, title, it.get("author"), it.get("url"), target, None, None,
+                None, it.get("engagement"), extract_term_ratios(it.get("distribution")),
+                status_override=status,
+            ))
+        else:
+            blocks.append(f"- **#{idx}** 《{clean_inline(title)}》 · 目标词 `{clean_inline(target or '未设')}` · {status}")
+    if details:
+        return f"{header}\n\n---\n\n" + "\n\n---\n\n".join(blocks)
+    return f"{header}\n\n" + "\n".join(blocks)
 
 
 def render_query_md(res):
@@ -254,6 +251,32 @@ def render_query_md(res):
         extract_term_ratios(result),
     )
     return f"### 🎯 抖音评论区置顶蓝词 · 核验播报\n\n{block}"
+
+
+
+def query_is_pending(query):
+    return (query.get("run") or {}).get("status") in ("排队中", "查询中", "pending", "checking", "running")
+
+
+def format_query_result(query, full_json):
+    checking = query_is_pending(query)
+    summary = render_query_md({**query, "checking": checking})
+    if full_json:
+        return {"summaryMarkdown": summary, **query, "checking": checking}
+    return {
+        "summaryMarkdown": summary,
+        "id": query.get("id"),
+        "videoId": query.get("videoId"),
+        "checking": checking,
+        "status": (query.get("run") or {}).get("status"),
+    }
+
+
+def get_query_status(cfg, run_id, video_id=None, timeout=30):
+    if not isinstance(run_id, str) or not run_id.strip():
+        raise RuntimeError("请通过 --run-id 提供蓝词查询任务 ID。")
+    suffix = "?" + urllib.parse.urlencode({"videoId": video_id}) if video_id else ""
+    return api_request(cfg, "GET", f"blue-terms/queries/{urllib.parse.quote(run_id.strip(), safe='')}{suffix}", timeout=timeout)
 
 
 def render_account_welcome_md(account, is_first_setup=False):
@@ -319,9 +342,10 @@ def main():
             "commands": [
                 "setup --key <ddn_live_xxx>",
                 "account",
-                "videos [--page 1] [--status matched|unmatched|checking|failed] [--q <词>]",
+                "videos [--page 1] [--status matched|unmatched|checking|failed] [--q <词>] [--details] [--json]",
                 "video --video-id <#1|uuid>",
                 "query [--url <口令或链接>] [--video-id <#1|uuid>] [--word <词>] [--wait]",
+                "query-status --run-id <任务 ID>",
                 "schedule [--url <链接>] [--video-id <#1|uuid>] --word <词> [--interval 60]",
                 "schedule-toggle --id <scheduleId> --enabled <true|false>",
                 "real-search-quote --video-id <#1|uuid> [--quantity 20]",
@@ -378,11 +402,12 @@ def main():
         res = api_request(cfg, "GET", "blue-terms/videos" + (f"?{qs}" if qs else ""))
         refs = build_video_refs(res.get("items"))
         save_refs(refs)
+        summary = render_videos_md(res, details=full_json or bool(flags.get("details")))
         if full_json:
-            print(json.dumps({"summaryMarkdown": render_videos_md(res), "refs": refs, **res}, ensure_ascii=False, indent=2))
+            print(json.dumps({"summaryMarkdown": summary, "refs": refs, **res}, ensure_ascii=False, indent=2))
         else:
             print(json.dumps({
-                "summaryMarkdown": render_videos_md(res),
+                "summaryMarkdown": summary,
                 "page": res.get("page"),
                 "pageCount": res.get("pageCount"),
                 "total": res.get("total"),
@@ -395,6 +420,11 @@ def main():
         if not vid:
             raise RuntimeError("请通过 --video-id 提供视频 UUID 或序号（如 #1）。")
         print(json.dumps(api_request(cfg, "GET", f"blue-terms/videos/{urllib.parse.quote(vid)}"), ensure_ascii=False, indent=2))
+        return
+
+    if cmd == "query-status":
+        item = get_query_status(cfg, flags.get("run-id"))
+        print(json.dumps(format_query_result(item, full_json), ensure_ascii=False, indent=2))
         return
 
     if cmd == "query":
@@ -412,21 +442,22 @@ def main():
         req_id = str(flags.get("idempotency-key") or uuid.uuid4())
         submitted = api_request(cfg, "POST", "blue-terms/queries", body, {"Idempotency-Key": req_id})
 
-        def fmt_lean(q):
-            return {"summaryMarkdown": render_query_md(q), "id": q.get("id"), "videoId": q.get("videoId"), "checking": q.get("checking")}
-
-        if not flags.get("wait"):
-            item = {**submitted, "checking": True}
-            print(json.dumps({"summaryMarkdown": render_query_md(item), **item} if full_json else fmt_lean(item), ensure_ascii=False, indent=2))
-            return
-        deadline = time.time() + float(flags.get("timeout-ms", 120000)) / 1000.0
         latest = submitted
-        while time.time() < deadline:
-            time.sleep(3)
-            latest = api_request(cfg, "GET", f"blue-terms/queries/{urllib.parse.quote(submitted['id'])}?videoId={urllib.parse.quote(submitted['videoId'])}")
-            if not latest.get("checking"):
-                break
-        print(json.dumps({"summaryMarkdown": render_query_md(latest), **latest} if full_json else fmt_lean(latest), ensure_ascii=False, indent=2))
+        if flags.get("wait"):
+            deadline = time.monotonic() + float(flags.get("timeout-ms", 120000)) / 1000.0
+            while query_is_pending(latest) and time.monotonic() + 3 < deadline:
+                time.sleep(3)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    latest = get_query_status(cfg, submitted["id"], submitted["videoId"], min(remaining, 30))
+                except (TimeoutError, urllib.error.URLError) as exc:
+                    timed_out = isinstance(exc, TimeoutError) or isinstance(exc.reason, TimeoutError)
+                    if not timed_out or remaining > 30:
+                        raise
+                    break
+        print(json.dumps(format_query_result(latest, full_json), ensure_ascii=False, indent=2))
         return
 
     if cmd == "schedule":
