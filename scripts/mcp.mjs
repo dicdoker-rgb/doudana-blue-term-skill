@@ -4,7 +4,7 @@ import { renderQueryMarkdown, runAction } from './doudana.mjs'
 
 const SERVER_INFO = {
   name: 'doudana-blue-term',
-  version: '1.1.1',
+  version: '1.1.2',
 }
 
 const BRAND_FIELDS = {
@@ -71,7 +71,7 @@ const TOOLS = [
   },
   {
     name: 'doudana_videos',
-    description: '巡检已关注视频的目标词命中和采集状态。默认每条视频一行，指定 details=true 展开本页全部出词和互动数据。',
+    description: '只读巡检已关注视频的目标词命中和采集状态。默认每条视频一行，指定 details=true 展开本页全部出词和互动数据。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -88,7 +88,7 @@ const TOOLS = [
   },
   {
     name: 'doudana_video',
-    description: '只读查看指定关注视频的最近有效蓝词结果、完整出词和互动数据，无需重新采集。',
+    description: '用户明确要求查看已有结果时，读取指定关注视频最近有效的蓝词结果、完整出词和互动数据。收到新的作品链接、分享口令或复查请求时用 doudana_query。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -99,7 +99,7 @@ const TOOLS = [
   },
   {
     name: 'doudana_query',
-    description: '提交新的真机蓝词核验并默认等待结果。若仍在采集，用 doudana_query_status 和当前任务编号继续。首次查询可传视频链接和一个目标词或同一品牌下的多个已保存目标词。',
+    description: '用户发来抖音作品链接或分享口令、要求再查或复查时，提交新一轮真机蓝词核验。重复发送同一作品也重新核验。默认等待并保留核验播报的格式。若仍在采集，用 doudana_query_status 和当前任务编号继续。首次查询可传一个目标词或同一品牌下的多个已保存目标词。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -114,7 +114,7 @@ const TOOLS = [
   },
   {
     name: 'doudana_query_status',
-    description: '用任务编号继续等待同一轮蓝词核验，完成后返回完整出词。需要立刻查看进度时传 wait=false。',
+    description: '用已有任务编号继续读取同一轮蓝词核验，完成后按核验播报格式返回完整出词和互动。需要查看当前进度时传 wait=false。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -296,9 +296,8 @@ async function handleToolCall(name, args = {}) {
       }
       const instruction = continueAutomatically ? '请调用' : '稍后可调用'
       const status = result.checking && !result.pollError ? '本轮仍在采集。' : ''
-      text += `\n\n${status}${instruction} \`${tool}\`，传入 \`${JSON.stringify(nextArgs)}\` 继续同一轮。`
+      text += `\n\n${status}${instruction} \`${tool}\`，用上方任务编号继续同一轮。`
     }
-    text += `\n\n<!-- query: ${JSON.stringify(structuredContent)} -->`
   }
 
   return {

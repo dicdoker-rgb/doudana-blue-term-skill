@@ -10,7 +10,7 @@ metadata:
 # Doudana 蓝词监控与真人搜助手
 
 ## 1. 调用方式（优先快路径）
-- 已挂载 Doudana MCP 时直接使用 MCP 工具。只查已有结果用 `doudana_videos` 或 `doudana_video`，发起新一轮核验才用 `doudana_query`。
+- 用户发来抖音视频链接、分享口令，或明确要求复查某条视频时，用 `doudana_query` 发起新一轮核验。同一个视频在新消息里再次发来，也按新一轮处理；已有监控复查时沿用该视频的目标词。用户明确要看上轮或历史结果时，用 `doudana_video`；批量巡检用 `doudana_videos`。首次查词先确认目标词。
 - **如果使用 CLI 脚本**：直接运行当前技能目录下的 `scripts/doudana.mjs`（无 Node 时换 `scripts/doudana.py`）：
   ```bash
   node "<技能目录>/scripts/doudana.mjs" <command> [options]
@@ -20,8 +20,8 @@ metadata:
 - 查词时指定一个新词，站点会同时保存它。收到多个未保存的词时，按用户的意思添加，成功后再提交同一轮查询。
 
 ## 2. 极速输出规范（直接复用 `summaryMarkdown`，不复读冗余信息）
-1. 直接展示工具摘要。巡检默认每条视频一行。要看一条就用 `doudana_video`，用户要展开本页才传 `details: true`。详细模式完整展示标题、出词和占比。模板见 [references/templates.md](references/templates.md)。
-2. 新核验默认等待结果。工具返回「排队中」或「查询中」时，继续用该任务编号调用 `doudana_query_status`，CLI 用返回的 `resumeCommand`。完成或失败后再给最终结果，同一轮只提交一次。超过约 90 秒仍无结果时，告知当前进度和任务编号。用户明确只要提交或查看当前进度时才传 `wait: false`（CLI 用 `--no-wait`）。
+1. 最终回答直接展示工具生成的 `summaryMarkdown`，MCP 用可见的 Markdown 播报。单视频顺序为「视频、目标词和状态 → 点赞、评论、收藏、分享 → 实际出词与比例」。巡检默认每条视频一行；要展开本页时传 `details: true`。参见 [播报模板](references/templates.md)。
+2. 新核验默认等结果。等候期间，只用当前任务编号调 `doudana_query_status`，CLI 用 `resumeCommand`；同一轮只提交一次。完成或失败后再给最终答复。超过约 90 秒仍无结果时，报当前进度和任务编号。用户明确只要提交或查看当前进度时才用 `wait: false`（CLI 用 `--no-wait`）。
 3. 展示时用 `#1`、`#2` 指代视频。出词统计使用百分比。
 4. **计费口径**：平台统一采用人民币「账户余额（`¥X.XX`）」结算，**严禁出现“积分”字样**。
 5. **真人搜下单**：先调用 `real-search-quote` 展示报价，得到用户明确确认后才加 `--confirm` 下单。

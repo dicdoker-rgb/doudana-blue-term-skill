@@ -50,6 +50,7 @@ curl -fsSL https://doudana.com/downloads/install.sh | bash
 
 - `doudana_videos` 查看关注列表。用 `doudana_video` 查看一条的详细结果，或传 `details: true` 展开本页。CLI 对应 `videos --details`。
 - `doudana_query` 提交真机核验，默认等待约 45 秒。仍在排队或采集时，用 `doudana_query_status` 或 CLI 的 `query-status --run-id <任务编号>` 续查同一个任务。只想提交或查看当时的进度时，传 `wait: false` 或使用 CLI 的 `--no-wait`。
+- 再次把同一视频链接或分享口令发给助手，会发起一轮新核验。结果沿用统一的 Markdown 播报，显示作品与目标词、命中状态、互动数据和实际出词比例。
 - `doudana_words` 分页查看账号的主词、备选词和品牌。`doudana_add_word` 保存一个新主词，可同时填写多个备选词。账号有多个品牌时可以指定品牌。
 - 查同一条视频的多个词时，把已保存的同品牌主词传给 `doudana_query` 的 `words` 数组。定时监控使用相同选词规则。每个主词下的备选词自动计入命中。
 
@@ -81,7 +82,7 @@ curl -fsSL https://doudana.com/downloads/install.sh | bash
 | `GET /blue-terms/videos/:videoId` | `blue:read` | 获取单条视频历史核验与真人搜概况 |
 | `GET /blue-terms/words` | `blue:read` | 分页查看账号的目标词和备选词 |
 | `POST /blue-terms/words` | `blue:query` | 保存目标词，接口用逗号分隔的字符串传递备选词 |
-| `POST /blue-terms/queries` | `blue:query` | 提交抖音口令/链接执行真机蓝词核验 |
+| `POST /blue-terms/queries` | `blue:query` | 提交抖音口令/链接执行真机核验；`fresh: true` 为本次提交发起独立一轮，同一 `Idempotency-Key` 仍关联同一轮 |
 | `GET /blue-terms/queries/:runId` | `blue:read` | 查询单轮蓝词核验状态与各词占比 |
 | `POST /blue-terms/schedules` | `blue:query` | 开启或更新定时蓝词监控 |
 | `GET /real-search/videos/:videoId` | `blue:read` | 查询视频真人搜单价、剩余额度与余额 |

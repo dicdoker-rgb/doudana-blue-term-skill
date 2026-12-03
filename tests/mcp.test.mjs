@@ -7,8 +7,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { renderQueryMarkdown } from '../scripts/doudana.mjs'
 
 const serverScript = fileURLToPath(new URL('../scripts/mcp.mjs', import.meta.url))
+const cliScript = fileURLToPath(new URL('../scripts/doudana.mjs', import.meta.url))
 const videoId = 'c42dd978-026d-4007-ac87-6d99da2e9313'
 const runId = 'cb92ec8d-9dee-4105-a50c-f1e5d17970a6'
 const brand = { id: '8037547e-58ec-4ce5-a3e5-0ea41aee2812', name: '示例品牌' }
@@ -61,6 +63,7 @@ async function fixture(t, responses) {
   })
   const requests = []
   const bodies = []
+  const idempotencyKeys = []
   const server = createServer(async (request, response) => {
     const route = request.method + ' ' + request.url
     let body = ''
@@ -68,6 +71,8 @@ async function fixture(t, responses) {
     for await (const chunk of request) body += chunk
     requests.push(route)
     if (body) bodies.push({ route, body: JSON.parse(body) })
+    const requestId = request.headers['idempotency-key']
+    if (requestId) idempotencyKeys.push(requestId)
     const reply = responses[route]
     const payload = Array.isArray(reply) ? reply.shift() : reply
     response.writeHead(payload?.httpStatus ?? (payload ? 200 : 404), { 'content-type': 'application/json' })
@@ -77,10 +82,10 @@ async function fixture(t, responses) {
   await once(server, 'listening')
   t.after(() => new Promise((done) => server.close(done)))
 
-  async function rpc(method, params) {
+  async function run(script, args, input) {
     const child = spawn(
       process.execPath,
-      ['--import', isolateChild, serverScript],
+      ['--import', isolateChild, script, ...args],
       {
         env: {
           ...process.env,
@@ -98,10 +103,15 @@ async function fixture(t, responses) {
     child.stdout.setEncoding('utf8').on('data', (chunk) => (output += chunk))
     child.stderr.setEncoding('utf8').on('data', (chunk) => (errors += chunk))
     const exited = once(child, 'close')
-    child.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) + '\n')
+    child.stdin.end(input)
     const [code] = await exited
     assert.equal(code, 0, errors)
-    const message = JSON.parse(output)
+    return JSON.parse(output)
+  }
+
+  async function rpc(method, params) {
+    const input = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) + '\n'
+    const message = await run(serverScript, [], input)
     assert.ifError(message.error)
     return message.result
   }
@@ -109,6 +119,10 @@ async function fixture(t, responses) {
   return {
     requests,
     bodies,
+    idempotencyKeys,
+    async cli(...args) {
+      return run(cliScript, args)
+    },
     async list() {
       return (await rpc('tools/list')).tools
     },
@@ -192,9 +206,9 @@ test('MCP forwards existing multi-target selections and their brand to query and
   await assert.rejects(() => call('doudana_query', { videoId, word: words[0], words }))
   assert.deepEqual(requests, [account, query, account, schedule, query, schedule])
   assert.deepEqual(bodies, [
-    { route: query, body: { videoId, wordIds } },
+    { route: query, body: { fresh: true, videoId, wordIds } },
     { route: schedule, body: { videoId, wordIds, intervalMinutes: 30 } },
-    { route: query, body: { videoId, word: words[0], brandId: brand.id } },
+    { route: query, body: { fresh: true, videoId, word: words[0], brandId: brand.id } },
     { route: schedule, body: { videoId, word: words[0], brand: brand.name, intervalMinutes: 60 } },
   ])
 })
@@ -242,7 +256,7 @@ test('MCP query with wait disabled returns a resumable run ID with one POST', as
   assert.match(text, /排队中|采集中|查询中/)
   assert.ok(text.includes('任务编号 `' + runId + '`'))
   assert.ok(text.includes('doudana_query_status'))
-  assert.ok(text.includes(JSON.stringify({ runId })))
+  assert.equal(text.split(runId).length, 2)
   assert.deepEqual(result.structuredContent, {
     runId,
     checking: true,
@@ -254,6 +268,61 @@ test('MCP query with wait disabled returns a resumable run ID with one POST', as
     },
   })
   assert.deepEqual(requests, [route])
+})
+
+test('MCP repeated share submissions request fresh runs with distinct keys and retain the result format', async (t) => {
+  const submit = 'POST /blue-terms/queries'
+  const share = '复制打开抖音，看看这条作品 https://v.douyin.com/example/'
+  const nextRunId = '09cf1381-1731-43c9-bca1-9b80b28491ca'
+  const first = { id: runId, videoId, ...video, run: selected }
+  const next = {
+    ...first,
+    id: nextRunId,
+    run: {
+      ...selected,
+      id: nextRunId,
+      result: {
+        targetHitPercent: 60,
+        terms: [
+          { word: selected.target, ratio: '60%' },
+          { word: '新一轮完整蓝词', ratio: '40%' },
+        ],
+        engagement: { likes: 38, comments: 9, favorites: 6, shares: 2 },
+      },
+    },
+  }
+  const { call, requests, bodies, idempotencyKeys } = await fixture(t, {
+    [submit]: [first, next],
+  })
+  const oldResult = await call('doudana_query', { url: share })
+  const newResult = await call('doudana_query', { url: share })
+  assert.equal(oldResult.structuredContent.runId, runId)
+  assert.equal(newResult.structuredContent.runId, nextRunId)
+  const expected = renderQueryMarkdown({ ...next, checking: false })
+  assert.equal(newResult.content[0].text, expected + '\n\n任务编号 `' + nextRunId + '`')
+  assert.match(newResult.content[0].text, /新一轮完整蓝词.*40%/)
+  assert.match(newResult.content[0].text, /点赞 `38`.*评论 `9`.*收藏 `6`.*分享 `2`/)
+  assert.deepEqual(requests, [submit, submit])
+  assert.deepEqual(bodies, [1, 2].map(() => ({ route: submit, body: { fresh: true, url: share } })))
+  assert.equal(idempotencyKeys.length, 2)
+  for (const key of idempotencyKeys) assert.match(key, /^[\da-f-]{36}$/u)
+  assert.notEqual(...idempotencyKeys)
+})
+
+test('Node CLI uses the same explicit idempotency key to retry a fresh submission', async (t) => {
+  const submit = 'POST /blue-terms/queries'
+  const key = '8ab64ed4-c77a-4260-8666-e1e5997e9488'
+  const { cli, requests, bodies, idempotencyKeys } = await fixture(t, {
+    [submit]: { id: runId, videoId, ...video, run: selected },
+  })
+  const args = ['query', '--video-id', videoId, '--idempotency-key', key]
+  const first = await cli(...args)
+  const retry = await cli(...args)
+  assert.equal(first.id, runId)
+  assert.equal(retry.id, first.id)
+  assert.deepEqual(requests, [submit, submit])
+  assert.deepEqual(bodies, [1, 2].map(() => ({ route: submit, body: { fresh: true, videoId } })))
+  assert.deepEqual(idempotencyKeys, [key, key])
 })
 
 test('MCP query waits by default across checking and returns the same run result', async (t) => {

@@ -105,7 +105,7 @@ def api_request(cfg, method, path, body=None, extra_headers=None, timeout=30):
     headers = {
         "Accept": "application/json",
         "Authorization": f"Bearer {cfg['apiKey']}",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.0",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.2",
     }
     data = None
     if body is not None:
@@ -607,7 +607,7 @@ def main():
 
     if cmd == "query":
         wait_seconds = query_wait_seconds(flags)
-        body = {}
+        body = {"fresh": True}
         if isinstance(flags.get("url"), str):
             body["url"] = flags["url"]
         if isinstance(flags.get("video-id"), str):

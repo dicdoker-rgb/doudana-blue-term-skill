@@ -107,7 +107,7 @@ export async function apiRequest(cfg, method, path, body, extraHeaders = {}, sig
     method,
     headers: {
       Accept: 'application/json',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.0',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.2',
       Authorization: `Bearer ${cfg.apiKey}`,
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...extraHeaders,
@@ -575,7 +575,7 @@ export async function runAction(command, params = {}) {
 
   if (command === 'query') {
     const timeout = params.wait === false ? 0 : readQueryWaitMs(params.timeoutMs)
-    const body = await targetWordFields(cfg, params)
+    const body = { ...await targetWordFields(cfg, params), fresh: true }
     if (params.url) body.url = String(params.url)
     if (params.videoId) body.videoId = resolveVideoRef(params.videoId)
     const requestId = params.idempotencyKey || randomUUID()
