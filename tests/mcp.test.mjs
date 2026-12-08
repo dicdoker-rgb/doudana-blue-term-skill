@@ -605,17 +605,16 @@ test('CLI and MCP use the confirmed real-search quote for the submitted order', 
   const read = 'GET /real-search/videos/' + videoId
   const submit = 'POST /real-search/orders'
   const { call, cli, requests, bodies, idempotencyKeys } = await fixture(t, {
-    [read]: { unitPrice: 125, target: video.target, remaining: 100, balance: 5000 },
+    [read]: { unitPrice: 125, target: video.target, remaining: 100, balance: 10000 },
     [submit]: { httpStatus: 201 },
   })
-  const { structuredContent: quote } = await call('doudana_real_search_quote', {
-    videoId,
-    quantity: 4,
-  })
+  const { structuredContent: quote } = await call('doudana_real_search_quote', { videoId })
+  assert.equal(quote.requestedQuantity, 50)
   assert.equal(quote.unitPriceCents, 125)
   assert.equal(quote.targetWord, video.target)
-  assert.equal(quote.estimatedTotalYuan, '¥5.00')
-  const cliQuote = await cli('real-search-quote', '--video-id', videoId, '--quantity', '4')
+  assert.equal(quote.estimatedTotalYuan, '¥62.50')
+  const cliQuote = await cli('real-search-quote', '--video-id', videoId)
+  assert.equal(cliQuote.requestedQuantity, 50)
   assert.equal(cliQuote.unitPriceCents, quote.unitPriceCents)
   assert.equal(cliQuote.targetWord, quote.targetWord)
   assert.deepEqual(requests, [read, read])
@@ -633,7 +632,7 @@ test('CLI and MCP use the confirmed real-search quote for the submitted order', 
     '--unit-price-cents', String(cliQuote.unitPriceCents), '--target-word', cliQuote.targetWord,
     '--confirm', '--idempotency-key', runId,
   )
-  const order = { videoId, quantity: 4, unitPrice: 125, target: video.target }
+  const order = { videoId, quantity: 50, unitPrice: 125, target: video.target }
   assert.deepEqual(bodies, [{ route: submit, body: order }, { route: submit, body: order }])
   assert.deepEqual(idempotencyKeys, [runId, runId])
 })
@@ -647,7 +646,7 @@ test('real-search orders need consent and a complete quote and stop on stale pri
       { httpStatus: 403, detail: '缺少真人搜下单权限。' },
     ],
   })
-  const order = { videoId, quantity: 4, unitPriceCents: 125, targetWord: video.target, confirm: true }
+  const order = { videoId, quantity: 50, unitPriceCents: 125, targetWord: video.target, confirm: true }
   await assert.rejects(() => call('doudana_real_search_order', { ...order, confirm: false }), /用户同意/)
   await assert.rejects(() => call('doudana_real_search_order', { ...order, unitPriceCents: undefined }), /确认的单价和目标词/)
   await assert.rejects(() => call('doudana_real_search_order', { ...order, targetWord: undefined }), /确认的单价和目标词/)
@@ -657,4 +656,24 @@ test('real-search orders need consent and a complete quote and stop on stale pri
     await assert.rejects(() => call('doudana_real_search_order', order), reason)
   }
   assert.deepEqual(requests, [submit, submit, submit])
+})
+
+test('real search enforces the new minimum while preserving legacy order retry arguments', async (t) => {
+  const read = 'GET /real-search/videos/' + videoId
+  const submit = 'POST /real-search/orders'
+  const { call, cli, requests, bodies, idempotencyKeys } = await fixture(t, {
+    [read]: { unitPrice: 125, target: video.target, remaining: 49, balance: 10000 },
+    [submit]: { httpStatus: 201 },
+  })
+  const legacy = { videoId, quantity: 49, unitPriceCents: 125, targetWord: video.target, confirm: true }
+  await assert.rejects(() => call('doudana_real_search_quote', { videoId, quantity: 49 }), /至少 50 次/)
+  await assert.rejects(() => cli('real-search-quote', '--video-id', videoId, '--quantity', '49'), /至少 50 次/)
+  await assert.rejects(() => call('doudana_real_search_order', legacy), /至少 50 次/)
+  assert.deepEqual(requests, [])
+
+  await assert.rejects(() => call('doudana_real_search_quote', { videoId }), /还可下单 49 次/)
+  await call('doudana_real_search_order', { ...legacy, idempotencyKey: runId })
+  assert.deepEqual(requests, [read, submit])
+  assert.deepEqual(bodies, [{ route: submit, body: { videoId, quantity: 49, unitPrice: 125, target: video.target } }])
+  assert.deepEqual(idempotencyKeys, [runId])
 })

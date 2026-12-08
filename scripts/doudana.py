@@ -14,6 +14,7 @@ import urllib.request
 import uuid
 
 DEFAULT_BASE_URL = "https://doudana.com/api/v1"
+REAL_SEARCH_MIN_QUANTITY = 50
 CONFIG_DIR = Path.home() / ".doudana"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 REFS_FILE = CONFIG_DIR / "refs.json"
@@ -106,7 +107,7 @@ def api_request(cfg, method, path, body=None, extra_headers=None, timeout=30):
     headers = {
         "Accept": "application/json",
         "Authorization": f"Bearer {cfg['apiKey']}",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.5",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.6",
     }
     data = None
     if body is not None:
@@ -590,7 +591,7 @@ def main():
                 "schedule-quote [--days <天>] [--hours <小时>] [--interval 60]",
                 "schedule [--url <链接>] [--video-id <#1|uuid>] --word <词>... [--days <天>] [--hours <小时>] [--interval 60] --expected-price-cents <分>",
                 "schedule-toggle --id <scheduleId> --enabled <true|false>",
-                "real-search-quote --video-id <#1|uuid> [--quantity 20]",
+                f"real-search-quote --video-id <#1|uuid> [--quantity {REAL_SEARCH_MIN_QUANTITY}]",
                 "real-search-order --video-id <#1|uuid> --quantity <N> --unit-price-cents <分> --target-word <目标词> --confirm [--idempotency-key <UUID>]",
             ],
         }, ensure_ascii=False, indent=2))
@@ -768,10 +769,13 @@ def main():
         vid = resolve_video_ref(flags.get("video-id") or (pos[0] if pos else ""))
         if not vid:
             raise RuntimeError("请通过 --video-id 提供视频 UUID 或序号（如 #1）。")
-        qty = read_int(flags.get("quantity", 20), "真人搜次数")
-        if qty < 1:
-            raise RuntimeError("真人搜次数必须大于 0。")
+        qty = read_int(flags.get("quantity", REAL_SEARCH_MIN_QUANTITY), "真人搜次数")
+        if qty < REAL_SEARCH_MIN_QUANTITY:
+            raise RuntimeError(f"真人搜每笔至少 {REAL_SEARCH_MIN_QUANTITY} 次。")
         quote = api_request(cfg, "GET", f"real-search/videos/{urllib.parse.quote(vid)}")
+        remaining = quote.get("remaining")
+        if type(remaining) is int and remaining < REAL_SEARCH_MIN_QUANTITY:
+            raise RuntimeError(f"这条视频还可下单 {remaining} 次，真人搜每笔至少 {REAL_SEARCH_MIN_QUANTITY} 次。")
         unit = quote.get("unitPrice")
         total = unit * qty if unit is not None else None
         fmt = lambda c: None if c is None else f"¥{c / 100:.2f}"
@@ -816,6 +820,8 @@ def main():
         unit_price = read_int(flags["unit-price-cents"], "已确认的真人搜单价（分）")
         if unit_price < 1:
             raise RuntimeError("真人搜单价必须大于 0 分。")
+        if qty < REAL_SEARCH_MIN_QUANTITY and not flags.get("idempotency-key"):
+            raise RuntimeError(f"真人搜每笔至少 {REAL_SEARCH_MIN_QUANTITY} 次。")
         req_id = str(flags.get("idempotency-key") or uuid.uuid4())
         payload = {"videoId": vid, "quantity": qty, "unitPrice": unit_price, "target": target}
         try:

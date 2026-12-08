@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline'
-import { renderQueryMarkdown, runAction } from './doudana.mjs'
+import { realSearchMinQuantity, renderQueryMarkdown, runAction } from './doudana.mjs'
 
 const SERVER_INFO = {
   name: 'doudana-blue-term',
-  version: '1.1.5',
+  version: '1.1.6',
 }
 
 const BRAND_FIELDS = {
@@ -186,7 +186,12 @@ const TOOLS = [
       type: 'object',
       properties: {
         videoId: { type: 'string', description: '视频 UUID 或关注列表序号（如 #1）' },
-        quantity: { type: 'integer', minimum: 1, description: '拟下单真人搜次数，默认 20' },
+        quantity: {
+          type: 'integer',
+          minimum: realSearchMinQuantity,
+          default: realSearchMinQuantity,
+          description: '拟下单真人搜次数',
+        },
       },
       required: ['videoId'],
     },
@@ -198,7 +203,11 @@ const TOOLS = [
       type: 'object',
       properties: {
         videoId: { type: 'string', description: '视频 UUID 或关注列表序号（如 #1）' },
-        quantity: { type: 'integer', minimum: 1, description: '用户确认的真人搜次数' },
+        quantity: {
+          type: 'integer',
+          minimum: 1,
+          description: `用户确认的真人搜次数，新单至少 ${realSearchMinQuantity} 次。已有订单重试时使用原次数和操作编号。`,
+        },
         unitPriceCents: { type: 'integer', minimum: 1, description: '用户确认的报价单价，单位为人民币分' },
         targetWord: { type: 'string', minLength: 1, description: '用户确认的报价目标词' },
         confirm: { type: 'boolean', description: '必须由用户明确同意后再传 true' },
@@ -332,7 +341,7 @@ async function handleToolCall(name, args = {}, progressToken) {
     case 'doudana_real_search_quote':
       result = await runAction('real-search-quote', {
         videoId: args.videoId,
-        quantity: args.quantity ?? 20,
+        quantity: args.quantity,
       })
       break
     case 'doudana_real_search_order':

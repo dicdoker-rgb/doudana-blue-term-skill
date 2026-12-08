@@ -25,7 +25,7 @@ metadata:
 3. 展示时用 `#1`、`#2` 指代视频。出词统计使用百分比。
 4. **蓝词查询**先报价。每个账号的每条视频首查免费，复查按后台配置收费。本轮价格为 0 可直接提交；有费用时，先展示人民币金额与余额，请用户明确确认。按本次报价传 `expectedPriceCents`（CLI 用 `--expected-price-cents`）。价格变动时重新报价和确认。资金变动请求有不明确的网络结果时，使用同一次操作编号重试。
 5. **定时监控**用 `doudana_schedule_quote` 确认总时长、查询间隔和费用，每满 24 小时折成 1 天。用户确认后用 `doudana_schedule` 提交同样的参数和 `expectedPriceCents`。已有任务启停只用任务编号。
-6. **真人搜**先用 `doudana_real_search_quote` 展示目标词、次数、单价和预计扣费。用户明确同意后，提交报价返回的视频编号、次数、目标词和单价，并传入 `confirm: true` 与本次操作编号。单价或目标词变化时重新报价并确认。提交结果不明确时用原操作编号和参数重试。
+6. **真人搜**新订单每笔至少 50 次，报价默认 50 次。先用 `doudana_real_search_quote` 展示目标词、次数、单价和预计扣费。用户明确同意后，提交报价返回的视频编号、次数、目标词和单价，并传入 `confirm: true` 与本次操作编号。单价或目标词变化时重新报价并确认。提交结果不明确时用原操作编号和参数重试。
 
 ## 3. 常用 CLI 子命令速查
 - `setup --key "ddn_live_xxx"` — 绑定密钥并输出自我介绍与余额/充值提醒
@@ -39,5 +39,5 @@ metadata:
 - `query-status --run-id <任务编号> [--no-wait]` — 续查指定任务的结果
 - `schedule-quote --days 1 --hours 6 --interval 60` → 确认后 `schedule --video-id <id> --word "词" --days 1 --hours 6 --interval 60 --expected-price-cents <分>`
 - `schedule-toggle --id <id> --enabled false` — 暂停原定时监控
-- `real-search-quote --video-id <id> --quantity 20` → 确认后 `real-search-order --video-id <id> --quantity 20 --unit-price-cents <报价单价分> --target-word "报价目标词" --confirm --idempotency-key <操作UUID>`
+- `real-search-quote --video-id <id> --quantity 50` → 确认后 `real-search-order --video-id <id> --quantity 50 --unit-price-cents <报价单价分> --target-word "报价目标词" --confirm --idempotency-key <操作UUID>`
 （仅需脚本二次读取全量原始 JSON 字段时追加 `--json`）

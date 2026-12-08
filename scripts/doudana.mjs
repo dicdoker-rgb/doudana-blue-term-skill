@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const DEFAULT_BASE_URL = 'https://doudana.com/api/v1'
+export const realSearchMinQuantity = 50
 const queryWaitMs = 45_000
 const queryPollMs = 3_000
 const chinaDateTime = new Intl.DateTimeFormat('sv-SE', {
@@ -117,7 +118,7 @@ export async function apiRequest(cfg, method, path, body, extraHeaders = {}, sig
     method,
     headers: {
       Accept: 'application/json',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.5',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoudanaSkill/1.1.6',
       Authorization: `Bearer ${cfg.apiKey}`,
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...extraHeaders,
@@ -754,9 +755,14 @@ export async function runAction(command, params = {}) {
   if (command === 'real-search-quote') {
     const videoId = resolveVideoRef(params.videoId)
     if (!videoId) throw new Error('请通过 --video-id 提供视频 UUID 或序号（如 #1）。')
-    const quantity = readInteger(params.quantity ?? 20, '真人搜次数')
-    if (quantity < 1) throw new Error('真人搜次数必须大于 0。')
+    const quantity = readInteger(params.quantity ?? realSearchMinQuantity, '真人搜次数')
+    if (quantity < realSearchMinQuantity) {
+      throw new Error(`真人搜每笔至少 ${realSearchMinQuantity} 次。`)
+    }
     const quote = await apiRequest(cfg, 'GET', `real-search/videos/${encodeURIComponent(videoId)}`)
+    if (Number.isSafeInteger(quote.remaining) && quote.remaining < realSearchMinQuantity) {
+      throw new Error(`这条视频还可下单 ${quote.remaining} 次，真人搜每笔至少 ${realSearchMinQuantity} 次。`)
+    }
     const totalCents = quote.unitPrice != null ? quote.unitPrice * quantity : null
     const fmtYuan = (cents) => (cents == null ? null : `¥${(cents / 100).toFixed(2)}`)
     const payload = {
@@ -802,6 +808,9 @@ export async function runAction(command, params = {}) {
     }
     const unitPrice = readInteger(params.unitPriceCents, '已确认的真人搜单价（分）')
     if (unitPrice < 1) throw new Error('真人搜单价必须大于 0 分。')
+    if (quantity < realSearchMinQuantity && !params.idempotencyKey) {
+      throw new Error(`真人搜每笔至少 ${realSearchMinQuantity} 次。`)
+    }
     const requestId = params.idempotencyKey || randomUUID()
     try {
       return await apiRequest(
@@ -842,7 +851,7 @@ async function cliMain() {
             'schedule-quote [--days <天>] [--hours <小时>] [--interval 60]',
             'schedule [--url <链接>] [--video-id <#1|uuid>] --word <词>... [--days <天>] [--hours <小时>] [--interval 60] --expected-price-cents <分>',
             'schedule-toggle --id <scheduleId> --enabled <true|false>',
-            'real-search-quote --video-id <#1|uuid> [--quantity 20]',
+            `real-search-quote --video-id <#1|uuid> [--quantity ${realSearchMinQuantity}]`,
             'real-search-order --video-id <#1|uuid> --quantity <N> --unit-price-cents <分> --target-word <目标词> --confirm [--idempotency-key <UUID>]',
           ],
         },
